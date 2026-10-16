@@ -1,5 +1,6 @@
 # This module is derived from asyncpg-listen (https://github.com/anna-money/asyncpg-listen),
-# modified for PgBus (bounded per-channel concurrency, jittered reconnect backoff).
+# modified for PgBus (bounded per-channel concurrency, jittered reconnect backoff, notifications collapsed on
+# arrival under ListenPolicy.LAST, a readiness event, and a synthetic notification after every reconnect).
 #
 # MIT License
 #
@@ -85,14 +86,23 @@ class NotificationListener:
         policy: ListenPolicy = ListenPolicy.ALL,
         notification_timeout: float = 30,
         max_concurrency_per_channel: int = 1,
+        ready: Optional[asyncio.Event] = None,
     ) -> None:
+        """Listen until cancelled.
+
+        `ready` is set once LISTEN is active on every channel, so the caller can drain existing work knowing
+        that anything sent from then on produces a notification.
+        """
         queue_per_channel: Dict[str, "asyncio.Queue[Notification]"] = {
             channel: asyncio.Queue() for channel in handler_per_channel.keys()
         }
 
         read_notifications_task = asyncio.create_task(
             self._read_notifications(
-                queue_per_channel=queue_per_channel, check_interval=max(1.0, notification_timeout / 3.0)
+                queue_per_channel=queue_per_channel,
+                check_interval=max(1.0, notification_timeout / 3.0),
+                collapse=policy == ListenPolicy.LAST,
+                ready=ready,
             ),
             name=__package__,
         )
@@ -177,9 +187,14 @@ class NotificationListener:
             await NotificationListener._cancel_and_await_tasks(list(inflight))
 
     async def _read_notifications(
-        self, queue_per_channel: Dict[str, "asyncio.Queue[Notification]"], check_interval: float
+        self,
+        queue_per_channel: Dict[str, "asyncio.Queue[Notification]"],
+        check_interval: float,
+        collapse: bool = False,
+        ready: Optional[asyncio.Event] = None,
     ) -> None:
         failed_connect_attempts = 1
+        connected_before = False
         while True:
             try:
                 connection = await self._connect()
@@ -189,7 +204,14 @@ class NotificationListener:
                     await connection.execute(f"SET application_name TO 'PgBusHost-{'-'.join(queue_per_channel.keys())}'")
 
                     for channel, queue in queue_per_channel.items():
-                        await connection.add_listener(channel, self._get_push_callback(queue))
+                        push = self._get_push_callback(queue, collapse)
+                        await connection.add_listener(channel, push)
+                        if connected_before:
+                            # Anything sent while the connection was down produced no notification here.
+                            push(None, None, channel, None)
+                    connected_before = True
+                    if ready is not None:
+                        ready.set()
 
                     # Periodic round trip so a silently dropped socket raises and triggers a reconnect;
                     # is_closed() alone never notices a dead TCP session.
@@ -213,8 +235,18 @@ class NotificationListener:
                 failed_connect_attempts += 1
 
     @staticmethod
-    def _get_push_callback(queue: "asyncio.Queue[Notification]") -> Callable[[Any, Any, Any, Any], None]:
+    def _get_push_callback(
+        queue: "asyncio.Queue[Notification]", collapse: bool = False
+    ) -> Callable[[Any, Any, Any, Any], None]:
         def _push(_: Any, __: Any, channel: Any, payload: Any) -> None:
+            if collapse:
+                # Keep at most one pending notification: while dispatch is blocked a hot producer would
+                # otherwise grow the queue without bound, and only the latest one is ever dispatched.
+                while True:
+                    try:
+                        queue.get_nowait()
+                    except asyncio.QueueEmpty:
+                        break
             queue.put_nowait(Notification(channel, payload))
 
         return _push

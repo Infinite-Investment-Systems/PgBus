@@ -2,7 +2,7 @@
 import asyncio
 import logging
 
-from infsystems.pgbus.bus_model import PgBusMessage
+from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage
 from tests import handlers
 from tests.conftest import count, listener_pid, register, registration, running_host, wait_until
 
@@ -245,3 +245,33 @@ async def test_listener_reconnects_after_its_backend_is_terminated(bus, db, pref
         assert await wait_until(lambda: count(db, "message_log", queue), timeout=10)
 
     assert handlers.CALLS[queue] == ["after reconnect"]
+
+
+async def test_message_sent_while_worker_sees_empty_queue_is_not_lost(bus, db, prefix):
+    """P1-2: a NOTIFY that arrives while the only worker is exiting after an empty pull still gets processed."""
+    queue = prefix + "wakeup"
+    await register(bus, registration(queue, "ok_handler"))
+    # A poll timeout far beyond the test's patience, so only the wake-up path can deliver the second message.
+    slow_poll = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+
+    async with running_host(bus, db, [queue], slow_poll) as host:
+        original_pull = host._pull_and_lock
+        raced = False
+
+        async def pull_then_send(queue_name, conn):
+            nonlocal raced
+            message = await original_pull(queue_name, conn)
+            if message is None and handlers.CALLS[queue] == ["first"] and not raced:
+                raced = True
+                # The worker has seen an empty queue but still holds its permit: send now and give the
+                # notification time to reach the listener before the worker exits.
+                await bus.send(queue, "msg", payload="second")
+                await asyncio.sleep(1)
+            return message
+
+        host._pull_and_lock = pull_then_send
+        await bus.send(queue, "msg", payload="first")
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=2), timeout=10)
+
+    assert raced
+    assert handlers.CALLS[queue] == ["first", "second"]

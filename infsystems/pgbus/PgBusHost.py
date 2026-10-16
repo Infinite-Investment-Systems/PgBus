@@ -38,6 +38,10 @@ class PgBusHost:
         self._puller_tasks = list()
         self._context_object_in_proc = context_object_in_proc
         self._queue_semaphores: dict[str, asyncio.Semaphore] = {}
+        # Set by the notification handler, cleared by a worker right before it pulls. A worker that finds the
+        # queue empty re-pulls instead of exiting when it is set, so a notification that arrived while every
+        # permit was held is never lost.
+        self._wake_pending: dict[str, bool] = {}
         self.status: str | None = None
 
     @staticmethod
@@ -278,24 +282,44 @@ class PgBusHost:
 
         workers_per_queue = max(1, self._setting.max_workers_per_queue)
         self._queue_semaphores = {q: asyncio.Semaphore(workers_per_queue) for q in queue_list}
-
-        # to process existing messages in the queue which were posted when no active listener existed
-        bootstrap_tasks = []
-        for queue_name in queue_list:
-            for _ in range(workers_per_queue):
-                bootstrap_tasks.append(self._launch_worker(queue_name))
-        await asyncio.gather(*bootstrap_tasks)
+        self._wake_pending = {q: False for q in queue_list}
 
         listener = pgbus_listener.NotificationListener(self.connect_func())
 
         self._logger.debug(f'Starting {len(queue_list)} listeners now...')
 
-        await listener.run(
-            {q: self._create_notification_handler(q) for q in queue_list},
-            policy=pgbus_listener.ListenPolicy.LAST,
-            notification_timeout=self._setting.timeout_in_minutes * 60,
-            max_concurrency_per_channel=workers_per_queue,
-        )
+        listening = asyncio.Event()
+        listener_task = asyncio.create_task(
+            listener.run(
+                {q: self._create_notification_handler(q) for q in queue_list},
+                policy=pgbus_listener.ListenPolicy.LAST,
+                notification_timeout=self._setting.timeout_in_minutes * 60,
+                max_concurrency_per_channel=workers_per_queue,
+                ready=listening,
+            ),
+            name='PgBusHost.listener')
+        try:
+            # LISTEN first, then drain what was posted while no listener existed: a message sent in between
+            # is then either seen by the drain or announced by a notification.
+            await self._wait_until_listening(listener_task, listening)
+            for queue_name in queue_list:
+                await self._wake(queue_name)
+            await listener_task
+        finally:
+            if not listener_task.done():
+                listener_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await listener_task
+
+    @staticmethod
+    async def _wait_until_listening(listener_task: asyncio.Task, listening: asyncio.Event) -> None:
+        ready = asyncio.create_task(listening.wait())
+        try:
+            await asyncio.wait({ready, listener_task}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            ready.cancel()
+        if listener_task.done():
+            listener_task.result()  # the listener only ends by failing; surface why
 
     def _create_notification_handler(
             self,
@@ -308,10 +332,14 @@ class PgBusHost:
             if isinstance(notification, pgbus_listener.Timeout):
                 self._logger.debug(notification)
 
-            await self._start_worker_if_available(_queue_name)
+            await self._wake(_queue_name)
             self._logger.debug(f"Notification for {queue_name} has been received.")
 
         return notification_handler
+
+    async def _wake(self, queue_name: str) -> None:
+        self._wake_pending[queue_name] = True
+        await self._start_worker_if_available(queue_name)
 
     async def _start_worker_if_available(self, queue_name: str) -> None:
         semaphore = self._queue_semaphores[queue_name]
@@ -401,15 +429,19 @@ class PgBusHost:
             async with self._bus.pool.acquire() as conn:
                 # looping to process all the existing messages in the queue
                 while not self._termination_requested:
+                    # Any notification from here on is either visible to the pull below or seen in the check
+                    # after it.
+                    self._wake_pending[channel] = False
                     try:
                         async with conn.transaction():
                             # fetch the top row and lock, skip it is locked by another session and go to the next
                             message = await self._pull_and_lock(channel, conn)
-                            if not message:
-                                return
-                            await self._handle_with_retries(message, conn)
+                            if message:
+                                await self._handle_with_retries(message, conn)
                     except _RetryAbandoned:
                         # Rolled back: the message stays in the queue for the next host.
+                        return
+                    if not message and not self._wake_pending.get(channel, False):
                         return
         finally:
             if semaphore:
