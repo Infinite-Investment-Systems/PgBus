@@ -1,0 +1,133 @@
+"""Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); otherwise every test is skipped."""
+import asyncio
+import contextlib
+import os
+import pathlib
+import time
+import uuid
+from typing import Awaitable, Callable
+
+import asyncpg
+import pytest
+from dotenv import find_dotenv, load_dotenv
+
+from infsystems.pgbus.PgBus import PgBus
+from infsystems.pgbus.PgBusHost import PgBusHost
+from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusRegistration
+from tests import handlers
+
+load_dotenv(find_dotenv())
+POSTGRES_URL = os.getenv("POSTGRES_URL")
+SETUP_SQL = pathlib.Path(__file__).resolve().parents[1] / "infsystems" / "pgbus" / "database" / "setup.sql"
+
+
+def pytest_collection_modifyitems(config, items):
+    if POSTGRES_URL:
+        return
+    skip = pytest.mark.skip(reason="POSTGRES_URL is not set")
+    for item in items:
+        item.add_marker(skip)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def database_schema():
+    """Apply setup.sql once; it is idempotent."""
+    if not POSTGRES_URL:
+        return
+
+    async def _apply():
+        conn = await asyncpg.connect(POSTGRES_URL)
+        try:
+            await conn.execute(SETUP_SQL.read_text())
+        finally:
+            await conn.close()
+
+    asyncio.run(_apply())
+
+
+@pytest.fixture
+def prefix():
+    """Unique queue-name prefix for one test; every row it creates is removed afterwards."""
+    return f"t{uuid.uuid4().hex[:10]}_"
+
+
+@pytest.fixture
+async def db(prefix):
+    conn = await asyncpg.connect(POSTGRES_URL)
+    try:
+        yield conn
+    finally:
+        for table in ("message", "dead_letter", "message_log", "registration"):
+            await conn.execute(f"DELETE FROM pgbus.{table} WHERE queue_name LIKE $1", prefix + "%")
+        for queue in [q for q in handlers.CALLS if q.startswith(prefix)]:
+            del handlers.CALLS[queue]
+        await conn.close()
+
+
+@pytest.fixture
+async def bus():
+    pg_bus = await PgBus.from_connection_string(POSTGRES_URL, max_pool_size=10)
+    try:
+        yield pg_bus
+    finally:
+        await pg_bus.pool.close()
+
+
+@pytest.fixture
+def settings():
+    return PgBusHostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
+
+
+def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> PgBusRegistration:
+    kwargs.setdefault("keep_log", True)
+    kwargs.setdefault("prevent_duplication", False)
+    return PgBusRegistration(queue_name=queue, message_type=message_type,
+                             handler_function=f"tests.handlers.{handler}", **kwargs)
+
+
+async def register(bus: PgBus, *regs: PgBusRegistration) -> None:
+    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
+    for reg in regs:
+        await host.register(reg)
+
+
+async def count(db: asyncpg.Connection, table: str, queue: str, expected: int | None = None) -> int | bool:
+    """Row count for one queue; with `expected`, whether the count equals it (handy inside wait_until)."""
+    n = await db.fetchval(f"SELECT count(*) FROM pgbus.{table} WHERE queue_name = $1", queue)
+    return n if expected is None else n == expected
+
+
+async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 15, interval: float = 0.2) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if await predicate():
+            return True
+        await asyncio.sleep(interval)
+    return await predicate()
+
+
+async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
+    return await db.fetchval("SELECT pid FROM pg_stat_activity WHERE application_name = $1 LIMIT 1",
+                             "PgBusHost-" + "-".join(queues))
+
+
+@contextlib.asynccontextmanager
+async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], settings: PgBusHostSettings):
+    """Run PgBusHost.start() in the background until its listener connection is up."""
+    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+    task = asyncio.create_task(host.start(list(queues)))
+    try:
+        assert await wait_until(lambda: _has_listener(db, queues, task)), "listener did not connect"
+        yield host
+    finally:
+        await host.stop()
+        # stop() does not stop the listener yet (P0-11, Phase 1), so cancel start() as well.
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+
+async def _has_listener(db, queues, task) -> bool:
+    if task.done():
+        task.result()  # surface start() failures
+    return await listener_pid(db, queues) is not None

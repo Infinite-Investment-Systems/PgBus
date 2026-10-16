@@ -1,0 +1,54 @@
+"""Handlers used by the integration tests. They are registered by dotted path (tests.handlers.<name>)."""
+import collections
+import os
+
+from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
+from infsystems.pgbus.bus_model import NoRetryException, PgBusMessage
+
+# In-process calls, keyed by queue name: list of payloads in the order they were handled.
+CALLS: "collections.defaultdict[str, list[str]]" = collections.defaultdict(list)
+
+
+async def ok_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    CALLS[message.queue_name].append(message.payload)
+
+
+async def failing_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    CALLS[message.queue_name].append(message.payload)
+    raise ValueError(f"failing_handler always fails: {message.payload}")
+
+
+async def no_retry_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    CALLS[message.queue_name].append(message.payload)
+    raise NoRetryException("do not retry this one")
+
+
+async def db_error_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    CALLS[message.queue_name].append(message.payload)
+    await context.shared_pg_connection.execute("SELECT 1/0")
+
+
+# Subprocess handlers cannot share memory with the test, so they append a line to the file named by the payload.
+
+def _touch(path: str, line: str) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(line + "\n")
+
+
+async def sub_ok_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    _touch(message.payload, "ok")
+
+
+async def sub_raise_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    _touch(message.payload, "raise")
+    raise ValueError("boom from the sub-process")
+
+
+async def sub_exit_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    _touch(message.payload, "exit")
+    os._exit(3)
+
+
+async def sub_no_retry_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    _touch(message.payload, "no-retry")
+    raise NoRetryException("do not retry this one")

@@ -141,6 +141,7 @@ Settings can also come from environment variables with the `PGBUS_` prefix, for 
 ## Developing locally
 - Install the package in editable mode with dev extras: `python -m pip install -e .[dev]`.
 - Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
+- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite applies `setup.sql`, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Tests in `tests/test_known_issues.py` are strict `xfail`s for defects listed in `docs/DESIGN_REVIEW.md`; they fail once the defect is fixed, so remove the marker then.
 
 ## License
 MIT. See `LICENSE`.
