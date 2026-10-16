@@ -1,3 +1,4 @@
+import dataclasses
 import multiprocessing
 import logging.handlers
 import platform
@@ -6,18 +7,28 @@ import traceback
 from pydoc import locate
 from infsystems.pgbus.PgBusHandlerContext import *
 import asyncio
-from infsystems.pgbus.bus_model import PgBusMessage
+from infsystems.pgbus.bus_model import NoRetryException, PgBusMessage
 
 logger = logging.getLogger(__name__)
 
 
-class NoRetryException(Exception):
-    """
-    Custom exception class to signal the consumer not to attempt any retries
-    """
-    def __init__(self, message):
-        self.message = message
-        super().__init__(self.message)
+@dataclasses.dataclass(frozen=True)
+class SubProcessResult:
+    """What the child reports back to the parent. Plain data, so it pickles whatever the handler raised."""
+    success: bool
+    no_retry: bool = False
+    exception_type: str | None = None
+    message: str | None = None
+    traceback: str | None = None
+
+
+class SubProcessHandlerError(Exception):
+    """A sub-process handler raised; carries the child's exception type and formatted traceback."""
+    def __init__(self, result: SubProcessResult):
+        self.exception_type = result.exception_type
+        self.child_message = result.message
+        self.child_traceback = result.traceback
+        super().__init__(result.traceback or f'{result.exception_type}: {result.message}')
 
 
 class PgBusSubProcessFork:
@@ -35,7 +46,7 @@ class PgBusSubProcessFork:
                   ):
         with multiprocessing.Manager() as mp_manager:
             logger_queue = mp_manager.Queue()
-            exception_queue = mp_manager.Queue()
+            result_queue = mp_manager.Queue()
 
             handlers = self._get_all_configured_handlers()
             listener = logging.handlers.QueueListener(
@@ -49,7 +60,7 @@ class PgBusSubProcessFork:
                                                     message,
                                                     handler_function,
                                                     logger_queue,
-                                                    exception_queue,
+                                                    result_queue,
                                                     logging.getLogger().getEffectiveLevel()))
             process.name = f'{message.queue_name}-{message.message_type}-{message.key}'
             process.start()
@@ -59,13 +70,13 @@ class PgBusSubProcessFork:
             listener.stop()
 
             exit_code = process.exitcode
-            exception = None
+            result: SubProcessResult | None = None
             try:
-                exception = exception_queue.get(timeout=1)
+                result = result_queue.get(timeout=1)
             except (Exception,):
                 pass
             finally:
-                self._deplete_queue(exception_queue)
+                self._deplete_queue(result_queue)
                 self._deplete_queue(logger_queue)
                 try:
                     process.terminate()
@@ -74,10 +85,12 @@ class PgBusSubProcessFork:
                 except Exception:
                     logger.debug('Failed to terminate sub-process %s', process.name, exc_info=True)
 
-            # A handler that raised reports its exception on the queue (and the child then exits non-zero);
-            # surface that exception unchanged.
-            if exception:
-                raise exception
+            # A handler that raised reports it on the queue (and the child then exits non-zero);
+            # surface the child's own exception rather than the exit code.
+            if result is not None and not result.success:
+                if result.no_retry:
+                    raise NoRetryException(result.traceback)
+                raise SubProcessHandlerError(result)
 
             # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
             # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
@@ -97,7 +110,7 @@ class PgBusSubProcessFork:
                          message: PgBusMessage,
                          handler_function: str,
                          logger_queue: multiprocessing.Queue,
-                         exception_queue: multiprocessing.Queue,
+                         result_queue: multiprocessing.Queue,
                          log_level: int = logging.WARNING):
         try:
             # Forward the child's records to the parent's handlers, at the parent's level.
@@ -113,12 +126,14 @@ class PgBusSubProcessFork:
             # noinspection PyCallingNonCallable
             asyncio.run(main=processor(context=context, message=message))
             logger.debug('%s finished successfully', handler_function)
+            result_queue.put(SubProcessResult(success=True))
 
         except Exception as ex:
-            if isinstance(ex, NoRetryException):
-                exception_queue.put(NoRetryException(traceback.format_exc()))
-            else:
-                exception_queue.put(Exception(traceback.format_exc()))
+            result_queue.put(SubProcessResult(success=False,
+                                              no_retry=isinstance(ex, NoRetryException),
+                                              exception_type=type(ex).__qualname__,
+                                              message=str(ex),
+                                              traceback=traceback.format_exc()))
             raise
 
     @staticmethod

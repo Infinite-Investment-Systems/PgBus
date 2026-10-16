@@ -119,6 +119,21 @@ async def test_subprocess_that_exits_without_raising_is_not_a_success(bus, db, p
     assert "exited with code 3" in error
 
 
+async def test_subprocess_no_retry_exception_is_not_retried(bus, db, prefix, settings, tmp_path):
+    """P0-2: NoRetryException raised in a sub-process reaches the parent as the same class."""
+    queue = prefix + "subnoretry"
+    marker = tmp_path / "calls.txt"
+    await register(bus, registration(queue, "sub_no_retry_handler", run_as_subprocess=True))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload=str(marker))
+        assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
+
+    assert lines(marker) == ["no-retry"]
+    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    assert "NoRetryException" in error and "do not retry this one" in error
+
+
 async def test_db_error_in_handler_ends_in_dead_letter(bus, db, prefix, settings):
     """P0-1: a DB error on the shared connection is retried and dead-lettered instead of poisoning the transaction."""
     queue = prefix + "dberr"
