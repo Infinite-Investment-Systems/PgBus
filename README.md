@@ -14,7 +14,7 @@ Producers enqueue messages; a host process listens on channels and dispatches ha
 - Configurable worker concurrency per queue.
 
 ## Requirements
-- Python 3.9+
+- Python 3.10+
 - PostgreSQL with `LISTEN/NOTIFY` enabled; a connection that supports session pooling (PgBouncer must be in session mode or bypassed for listeners).
 
 ## Install
@@ -126,7 +126,7 @@ await bus.defer(msg, minutes_in_future=5)
 - The included `setup.sql` must be applied before running producers/consumers.
 
 ## Developing locally
-- Install dev deps: `python -m pip install -r requirements.txt`.
+- Install the package in editable mode with dev extras: `python -m pip install -e .[dev]`.
 - Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
 
 ## License
