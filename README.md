@@ -10,7 +10,7 @@ Producers enqueue messages; a host process listens on channels and dispatches ha
 - PostgreSQL-backed queues using `LISTEN/NOTIFY` for near real-time delivery.
 - Commands (`send`), events (`publish` fan-out to multiple queues), and `defer` for scheduled work.
 - Duplicate prevention per queue, priorities, correlation keys, dead-letter queue, and optional message logging.
-- Pluggable handlers: run in-process or forked subprocesses for isolation.
+- Pluggable handlers: run in-process or in a separate Python process for isolation.
 - Configurable worker concurrency per queue.
 
 ## Requirements
@@ -18,14 +18,20 @@ Producers enqueue messages; a host process listens on channels and dispatches ha
 - PostgreSQL with `LISTEN/NOTIFY` enabled; a connection that supports session pooling (PgBouncer must be in session mode or bypassed for listeners).
 
 ## Install
+PgBus is not on PyPI yet; install it from a clone of this repository:
 ```bash
-python -m pip install pgbus
+python -m pip install .
 ```
+The distribution is named `pgbus`, but the import path is `infsystems.pgbus`.
 
 ## Database setup
-Run the included SQL once on your database:
+Run the included SQL once on your database. From a source checkout:
 ```bash
 psql "$POSTGRES_URL" -f infsystems/pgbus/database/setup.sql
+```
+The script is also installed with the package; print its location with:
+```bash
+python -c "import importlib.resources as r; print(r.files('infsystems.pgbus') / 'database' / 'setup.sql')"
 ```
 This creates the `pgbus` schema and tables (`registration`, `message`, `dead_letter`, `message_log`).
 
@@ -39,14 +45,18 @@ This creates the `pgbus` schema and tables (`registration`, `message`, `dead_let
 ## Quick start
 
 ### 1) Create a handler
-Create a module with an async function that accepts `context` and `message` (see `TestHandler.py` for more patterns):
+Create an importable module with an async function that takes `context: PgBusHandlerContext` and `message: PgBusMessage`. The annotations are required: `PgBusHost.register()` rejects handlers whose `context` and `message` parameters are not annotated with these types. See `TestHandler.py` for more patterns.
 
 ```python
 # my_handlers.py
 import logging
+from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
+from infsystems.pgbus.bus_model import PgBusMessage
 
-async def print_handler(context, message):
-	logging.info("Got %s on %s", message.payload, message.queue_name)
+logger = logging.getLogger(__name__)
+
+async def print_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+	logger.info("Got %s on %s", message.payload, message.queue_name)
 ```
 
 ### 2) Register the queue
@@ -110,19 +120,22 @@ await bus.defer(msg, minutes_in_future=5)
 ```
 
 ## Handler options
-- `run_as_subprocess=True` runs the handler in a forked process for isolation; otherwise it runs in-process and can share the DB connection via `context.shared_pg_connection`.
+- `run_as_subprocess=True` runs the handler in a new Python process (`multiprocessing.Process`, spawned rather than forked on Windows and macOS) for isolation. The handler then gets no bus and no shared connection, so its work is not part of the dequeue transaction; on spawn platforms the host script's entry point must be guarded with `if __name__ == "__main__":`. Otherwise the handler runs in-process and can share the DB connection, and its transaction, via `context.shared_pg_connection`.
 - `prevent_duplication=True` rejects enqueues with identical payload/queue/message_type already pending.
 - `keep_log=True` writes to `pgbus.message_log` after processing.
 
 ## Settings
 `PgBusHostSettings` (can be passed to `PgBusHost`):
-- `retry_count` / `retry_wait_time`: retries per message before moving to dead-letter.
-- `timeout_in_minutes`: idle timeout for notification polling.
-- `max_workers_per_queue`: concurrent workers per queue.
+- `retry_count` (default 3): number of retries after the first failed attempt, so a message is tried `retry_count + 1` times before it moves to the dead-letter queue.
+- `retry_wait_time` (default 2): base of the exponential back-off between attempts, in seconds. The wait before retry *n* is `retry_wait_time ** n`, so the default waits 2, 4 and 8 seconds. The message stays locked, inside its transaction, while the host waits.
+- `timeout_in_minutes` (default 1, minimum 1): how long a queue may go without a notification before the host polls it anyway. This is also the worst-case latency for deferred messages and for messages requeued from the dead-letter queue, because neither sends a notification when it becomes due.
+- `max_workers_per_queue` (default 1): concurrent workers per queue.
+
+Settings can also come from environment variables with the `PGBUS_` prefix, for example `PGBUS_RETRY_COUNT=5`.
 
 ## Operational notes
 - The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.
-- Dead letters are stored in `pgbus.dead_letter`; `move_from_dead_letter(queue, type)` can requeue items.
+- Dead letters are stored in `pgbus.dead_letter`; `PgBusHost.move_from_dead_letter(queue_name, message_type)` requeues them (passing `None` for both moves every dead letter). Requeued messages are picked up on the next poll, within `timeout_in_minutes`.
 - The included `setup.sql` must be applied before running producers/consumers.
 
 ## Developing locally
