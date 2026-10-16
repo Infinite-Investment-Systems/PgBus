@@ -49,7 +49,8 @@ class PgBusSubProcessFork:
                                                     message,
                                                     handler_function,
                                                     logger_queue,
-                                                    exception_queue))
+                                                    exception_queue,
+                                                    logging.getLogger().getEffectiveLevel()))
             process.name = f'{message.queue_name}-{message.message_type}-{message.key}'
             process.start()
 
@@ -95,21 +96,22 @@ class PgBusSubProcessFork:
                          message: PgBusMessage,
                          handler_function: str,
                          logger_queue: multiprocessing.Queue,
-                         exception_queue: multiprocessing.Queue):
-        _logger = logging.getLogger('infinite.PgBus')
-        _logger.info(f'Running {handler_function} in a sub-process....')
+                         exception_queue: multiprocessing.Queue,
+                         log_level: int = logging.WARNING):
         try:
+            # Forward the child's records to the parent's handlers, at the parent's level.
             h = logging.handlers.QueueHandler(logger_queue)
             root = logging.getLogger()
             root.addHandler(h)
-            root.setLevel(logging.INFO)
+            root.setLevel(log_level)
+            logger.debug('Running %s in a sub-process', handler_function)
             processor = locate(handler_function)
             # noinspection PyCallingNonCallable
             if platform.system() == 'Windows':
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             # noinspection PyCallingNonCallable
             asyncio.run(main=processor(context=context, message=message))
-            _logger.info(f'{handler_function} finished successfully....')
+            logger.debug('%s finished successfully', handler_function)
 
         except Exception as ex:
             if isinstance(ex, NoRetryException):

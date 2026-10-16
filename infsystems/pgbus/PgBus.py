@@ -12,9 +12,7 @@ class PgBus(BasePgBus):
     """
     def __init__(self, pg_pool: asyncpg.Pool):
         self.pool = pg_pool
-        self._logger = logging.getLogger()
-        if not self._logger.handlers:
-            self._logger = logging.getLogger('infinite.PgBus')
+        self._logger = logging.getLogger(__name__)
 
         self.registration_map: dict[str, PgBusRegistration] = dict()
 
@@ -165,7 +163,7 @@ class PgBus(BasePgBus):
                 await conn.fetchval(stmt, queue_name, message.key)
                 await self._insert_message(message=message, conn=conn, minutes_in_future=0)
 
-                self._logger.info("inserted one message into queue")
+                self._logger.debug("Inserted message %s into %s", message.key, queue_name)
 
             return True
 
@@ -196,8 +194,8 @@ class PgBus(BasePgBus):
                         conn=conn,
                         for_deferral=True
                         ):
-                    self._logger.info(
-                        f"message {message.message_type}@{message.queue_name} has been already deferred!")
+                    self._logger.debug(
+                        "Message %s@%s has already been deferred", message.message_type, message.queue_name)
                     return False
 
                 message_copy = message.model_copy(deep=True)
@@ -207,9 +205,9 @@ class PgBus(BasePgBus):
                     conn=conn,
                     minutes_in_future=minutes_in_future)
 
-                self._logger.info(
-                    f"message {message.message_type}@{message_copy.queue_name} has been deferred by "
-                    f"{minutes_in_future} minutes")
+                self._logger.debug(
+                    "Message %s@%s has been deferred by %s minutes",
+                    message.message_type, message_copy.queue_name, minutes_in_future)
         except Exception as ex:
             self._logger.exception(ex)
             raise RuntimeError("Failed to defer the message!") from ex

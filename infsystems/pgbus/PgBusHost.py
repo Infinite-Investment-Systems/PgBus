@@ -11,9 +11,7 @@ import datetime
 import inspect
 import contextlib
 import asyncpg
-import psutil
 import uuid6
-import gc
 import traceback
 
 class PgBusHost:
@@ -26,12 +24,7 @@ class PgBusHost:
 
         self._connection_string = connection_string_bypassed_pgbouncer
 
-        if not logger:
-            self._logger = logging.getLogger()
-            if not self._logger.handlers:
-                self._logger = logging.getLogger('infinite.PgBus')
-        else:
-            self._logger = logger
+        self._logger = logger or logging.getLogger(__name__)
 
         if not setting:
             self._setting = PgBusHostSettings()
@@ -47,14 +40,6 @@ class PgBusHost:
         self._queue_semaphores: dict[str, asyncio.Semaphore] = {}
         self.status: str | None = None
 
-    def _get_process_memory(self) -> float:
-        try:
-            process = psutil.Process()
-            return process.memory_info().rss / (1024 ** 2)
-        except (Exception,):
-            self._logger.exception("Error in calling memory_info", exc_info=True)
-            return 0
-
     @staticmethod
     def import_from_string(path: str):
         if not path:
@@ -63,7 +48,6 @@ class PgBusHost:
         # if the path is to a module
         try:
             module = import_module(path)
-            print(module)
             return module
 
         # if the path is to a attribute of a module (func/class/etc)
@@ -84,7 +68,8 @@ class PgBusHost:
         return self._bus.registration_map[map_key]
 
     async def _process_message(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
-        self._logger.info(f'processing {message.payload} from {message.queue_name} with correlation key {message.correlation_key}....')
+        self._logger.debug('Processing message %s (%s@%s, correlation key %s)',
+                           message.key, message.message_type, message.queue_name, message.correlation_key)
 
         registration = await self._get_registration_for_message(message)
 
@@ -157,8 +142,8 @@ class PgBusHost:
             message.payload, message.priority, message.correlation_key,
             error_message, message.scheduled_at, message.dequeued_at)
         self._logger.warning(
-            f"message {message.payload} has been pushed to dead-letter queue for "
-            f"{message.queue_name} with key {message.message_type}")
+            'Message %s (%s@%s) has been moved to the dead-letter queue',
+            message.key, message.message_type, message.queue_name)
         await self._add_to_message_log(message, conn, error_message)
         await self._delete_message(message, conn)
 
@@ -376,8 +361,6 @@ class PgBusHost:
                         while True:
                             attempt += 1
                             try:
-                                mem1 = self._get_process_memory()
-                                self._logger.debug(f"Total process memory (Mb) before handler execution : {mem1}")
                                 message_copy = message.model_copy(deep=True)
 
                                 await self._process_message(message_copy, conn)
@@ -403,11 +386,6 @@ class PgBusHost:
                                         self._logger.warning('Termination has been requested, returning.')
                                         return
                                     await asyncio.sleep(self._setting.retry_wait_time ** attempt)
-                            finally:
-                                del gc.garbage[:]
-                                gc.collect()
-                                mem2 = self._get_process_memory()
-                                self._logger.info(f"Change in process memory (Mb) after handler execution : {mem2 - mem1}")
         finally:
             if semaphore:
                 semaphore.release()

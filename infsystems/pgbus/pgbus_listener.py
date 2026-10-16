@@ -38,7 +38,7 @@ if sys.version_info < (3, 11, 0):
 else:
     from asyncio import timeout  # type: ignore
 
-logger = logging.getLogger(__package__)
+logger = logging.getLogger(__name__)
 
 
 class ListenPolicy(str, enum.Enum):
