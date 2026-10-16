@@ -79,7 +79,7 @@ class PgBus(BasePgBus):
             raise RuntimeError(f"Failed to publish the message to topic {topic_name}!") from ex
         finally:
             if needs_new_conn and conn:
-                await conn.close()
+                await self.pool.release(conn)
 
     async def _insert_message(self,
                               message: PgBusMessage,
@@ -174,7 +174,7 @@ class PgBus(BasePgBus):
             raise RuntimeError("Failed to enqueue the message!") from ex
         finally:
             if needs_new_conn and conn:
-                await conn.close()
+                await self.pool.release(conn)
 
     # @with_optional_connection()
     async def defer(self,
@@ -215,7 +215,7 @@ class PgBus(BasePgBus):
             raise RuntimeError("Failed to defer the message!") from ex
         finally:
             if needs_new_conn and conn:
-                await conn.close()
+                await self.pool.release(conn)
 
         return True
 
