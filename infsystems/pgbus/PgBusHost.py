@@ -12,6 +12,7 @@ import inspect
 import contextlib
 import asyncpg
 import uuid6
+import signal
 import traceback
 
 class PgBusHost:
@@ -42,6 +43,9 @@ class PgBusHost:
         # queue empty re-pulls instead of exiting when it is set, so a notification that arrived while every
         # permit was held is never lost.
         self._wake_pending: dict[str, bool] = {}
+        self._listener_task: asyncio.Task | None = None
+        self._stopping = asyncio.Event()  # set when stop() begins
+        self._stopped = asyncio.Event()  # set when stop() has finished draining
         self.status: str | None = None
 
     @staticmethod
@@ -93,17 +97,81 @@ class PgBusHost:
             await processor(context=context, message=message)
         self._logger.debug(f'Finished calling {registration.handler_function}.')
 
-    async def stop(self):
+    async def stop(self, graceful_timeout: float = 30) -> None:
+        """Stop the host and make start() return.
+
+        No new workers are launched and the listener is cancelled. In-flight handlers get up to
+        `graceful_timeout` seconds to finish; whatever is still running then is cancelled, which rolls its
+        transaction back and leaves the message in the queue. Calling stop() more than once is harmless.
+        """
         self._termination_requested = True
+        self._stopping.set()
+
+        listener_task = self._listener_task
+        if listener_task is not None and not listener_task.done():
+            listener_task.cancel()
+            # asyncio.wait, not await: it never swallows a cancellation of stop() itself.
+            await asyncio.wait({listener_task})
+
         # Done-callbacks remove tasks from _puller_tasks while we await, so work on a snapshot.
-        tasks = list(self._puller_tasks)
-        for t in tasks:
-            if not t.done():
-                t.cancel()
-        for t in tasks:
-            with contextlib.suppress(asyncio.CancelledError):
-                await t
-        self._puller_tasks = []
+        tasks = [t for t in self._puller_tasks if not t.done()]
+        if tasks:
+            self._logger.info('Waiting up to %s s for %d in-flight worker(s)', graceful_timeout, len(tasks))
+            _, pending = await asyncio.wait(tasks, timeout=graceful_timeout)
+            if pending:
+                self._logger.warning('Cancelling %d worker(s) still running after %s s; '
+                                     'their messages are rolled back and stay queued', len(pending), graceful_timeout)
+                for t in pending:
+                    t.cancel()
+                await asyncio.wait(pending)
+        self._stopped.set()
+
+    async def aclose(self) -> None:
+        await self.stop()
+
+    async def __aenter__(self) -> "PgBusHost":
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        await self.stop()
+
+    async def run_until_signal(self, queue_list: list[str], graceful_timeout: float = 30) -> None:
+        """Run start(queue_list) until SIGINT or SIGTERM, then stop gracefully.
+
+        Where the event loop cannot install signal handlers (Windows), Ctrl+C reaches the program as a
+        cancellation of the running task or as KeyboardInterrupt; the host is then stopped gracefully as well
+        and the interruption is re-raised.
+        """
+        loop = asyncio.get_running_loop()
+        start_task = asyncio.create_task(self.start(queue_list), name='PgBusHost.start')
+        stop_task: asyncio.Task | None = None
+
+        def _request_stop() -> None:
+            nonlocal stop_task
+            if stop_task is None:
+                self._logger.info('Stop signal received; stopping the host')
+                stop_task = asyncio.create_task(self.stop(graceful_timeout), name='PgBusHost.stop')
+
+        installed = []
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            try:
+                loop.add_signal_handler(sig, _request_stop)
+                installed.append(sig)
+            except (NotImplementedError, RuntimeError, ValueError):
+                pass  # not supported on this platform or outside the main thread
+        try:
+            # asyncio.wait, not await: an interruption must not cancel start() before stop() has drained.
+            await asyncio.wait({start_task})
+        except (asyncio.CancelledError, KeyboardInterrupt):
+            await self.stop(graceful_timeout)
+            await asyncio.wait({start_task})
+            raise
+        finally:
+            for sig in installed:
+                loop.remove_signal_handler(sig)
+        if stop_task is not None:
+            await stop_task
+        start_task.result()
 
     async def _add_to_message_log(self,
                                   message: PgBusMessage,
@@ -267,6 +335,7 @@ class PgBusHost:
         return _connect
 
     async def start(self, queue_list: list[str]):
+        """Process the given queues until stop() is called (or the task running start() is cancelled)."""
 
         if self._setting.timeout_in_minutes <= 0:
             raise ValueError('timeout_in_minutes should be at least one minute!')
@@ -276,6 +345,9 @@ class PgBusHost:
 
         if not queue_list:
             self._logger.warning('There was no registered queues in the provided list !')
+            return
+
+        if self._termination_requested:
             return
 
         self._logger.info(f'Starting the listeners for {queue_list} queues.')
@@ -289,7 +361,7 @@ class PgBusHost:
         self._logger.debug(f'Starting {len(queue_list)} listeners now...')
 
         listening = asyncio.Event()
-        listener_task = asyncio.create_task(
+        self._listener_task = listener_task = asyncio.create_task(
             listener.run(
                 {q: self._create_notification_handler(q) for q in queue_list},
                 policy=pgbus_listener.ListenPolicy.LAST,
@@ -302,14 +374,30 @@ class PgBusHost:
             # LISTEN first, then drain what was posted while no listener existed: a message sent in between
             # is then either seen by the drain or announced by a notification.
             await self._wait_until_listening(listener_task, listening)
-            for queue_name in queue_list:
-                await self._wake(queue_name)
-            await listener_task
+            if not listener_task.done():
+                for queue_name in queue_list:
+                    await self._wake(queue_name)
+            # stop() ends the listener by cancelling it; asyncio.wait does not turn that into our own exception.
+            await asyncio.wait({listener_task})
+            if not listener_task.cancelled():
+                listener_task.result()  # the listener only ends on its own by failing; surface why
         finally:
             if not listener_task.done():
                 listener_task.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await listener_task
+                await asyncio.wait({listener_task})
+            if self._termination_requested:
+                # stop() is draining the workers; return once it is done.
+                await self._stopped.wait()
+            else:
+                # start() failed or was cancelled: do not leave workers running behind the caller's back.
+                await self._cancel_workers()
+
+    async def _cancel_workers(self) -> None:
+        tasks = [t for t in self._puller_tasks if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     @staticmethod
     async def _wait_until_listening(listener_task: asyncio.Task, listening: asyncio.Event) -> None:
@@ -318,8 +406,6 @@ class PgBusHost:
             await asyncio.wait({ready, listener_task}, return_when=asyncio.FIRST_COMPLETED)
         finally:
             ready.cancel()
-        if listener_task.done():
-            listener_task.result()  # the listener only ends by failing; surface why
 
     def _create_notification_handler(
             self,
@@ -414,15 +500,19 @@ class PgBusHost:
                     await self._move_to_dead_letter(message, traceback.format_exc(), conn)
                     return
                 self._logger.warning('Attempt #%d for message %s failed: %s', attempt, message.key, ex, exc_info=True)
+                await self._sleep_unless_stopping(self._setting.retry_wait_time ** attempt)
                 if self._termination_requested:
-                    self._logger.warning('Termination has been requested, returning.')
+                    self._logger.warning('Termination has been requested; message %s stays queued.', message.key)
                     raise _RetryAbandoned()
-                await asyncio.sleep(self._setting.retry_wait_time ** attempt)
                 continue
 
             await self._add_to_message_log(message, conn)
             await self._delete_message(message, conn)
             return
+
+    async def _sleep_unless_stopping(self, delay: float) -> None:
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self._stopping.wait(), timeout=delay)
 
     async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
         try:

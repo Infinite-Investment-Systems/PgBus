@@ -1,4 +1,5 @@
 """Handlers used by the integration tests. They are registered by dotted path (tests.handlers.<name>)."""
+import asyncio
 import collections
 import os
 
@@ -50,6 +51,14 @@ async def swallowed_db_error_handler(context: PgBusHandlerContext, message: PgBu
         await context.shared_pg_connection.execute("SELECT 1/0")
     except Exception:
         pass
+
+
+async def slow_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Writes a row through the shared connection, then sleeps for `payload` seconds."""
+    CALLS[message.queue_name].append("start")
+    await _write_side_effect(context, message)
+    await asyncio.sleep(float(message.payload))
+    CALLS[message.queue_name].append("done")
 
 
 async def _write_side_effect(context: PgBusHandlerContext, message: PgBusMessage) -> None:

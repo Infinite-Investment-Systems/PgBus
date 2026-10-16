@@ -123,16 +123,19 @@ async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
 async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], settings: PgBusHostSettings):
     """Run PgBusHost.start() in the background until its listener connection is up."""
     host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
-    task = asyncio.create_task(host.start(list(queues)))
+    task = await start_host(host, db, queues)
     try:
-        assert await wait_until(lambda: _has_listener(db, queues, task)), "listener did not connect"
         yield host
     finally:
         await host.stop()
-        # stop() does not stop the listener yet (P0-11, Phase 1), so cancel start() as well.
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        await asyncio.wait_for(task, timeout=30)  # stop() makes start() return
+
+
+async def start_host(host: PgBusHost, db: asyncpg.Connection, queues: list[str]) -> asyncio.Task:
+    """Run host.start(queues) as a task and return it once the listener connection is up."""
+    task = asyncio.create_task(host.start(list(queues)))
+    assert await wait_until(lambda: _has_listener(db, queues, task)), "listener did not connect"
+    return task
 
 
 async def _has_listener(db, queues, task) -> bool:

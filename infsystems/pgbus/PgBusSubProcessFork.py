@@ -66,8 +66,16 @@ class PgBusSubProcessFork:
             process.start()
 
             # Wait for the process to complete using an executor to avoid blocking the asyncio event loop
-            await asyncio.get_running_loop().run_in_executor(None, process.join)
-            listener.stop()
+            try:
+                await asyncio.get_running_loop().run_in_executor(None, process.join)
+            except BaseException:
+                # Cancelled (host stop or handler timeout): the child must not outlive the attempt.
+                logger.warning('Killing sub-process %s', process.name)
+                process.kill()
+                process.join(5)
+                raise
+            finally:
+                listener.stop()
 
             exit_code = process.exitcode
             result: SubProcessResult | None = None
