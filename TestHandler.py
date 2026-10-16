@@ -21,7 +21,7 @@ async def run(context: PgBusHandlerContext, message: PgBusMessage) -> None:
         _logger.info(f'Just woke up @{message.queue_name}')
     elif message.message_type == 'defer':
         _logger.info('Running defer function.')
-        await context.bus.defer(message, int(message.payload))
+        await context.defer(message, int(message.payload))
     elif message.message_type == 'print':
         _logger.info('Running print function.')
         _logger.info(f'"{message.payload}" was sent to {message.queue_name}')

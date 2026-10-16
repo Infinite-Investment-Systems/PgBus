@@ -81,14 +81,17 @@ async def main():
 		keep_log=True,
 	))
 
-	await host.start(["demo_queue"])
+	# Runs until SIGINT/SIGTERM (Ctrl+C on Windows), then stops gracefully.
+	await host.run_until_signal(["demo_queue"])
+	await bus.pool.close()
 
-asyncio.run(main())
+if __name__ == "__main__":
+	asyncio.run(main())
 ```
 
 Notes:
 - `connection_string_bypassed_pgbouncer` should point to a session-capable connection for LISTEN/NOTIFY.
-- Concurrency per queue is controlled by `PgBusHostSettings.max_workers_per_queue` (default 1).
+- Concurrency per queue is controlled by `PgBusHostSettings.max_workers_per_queue` (default 1). The bus pool must be larger than the total number of workers; see [Pool sizing](#pool-sizing).
 
 ### 3) Produce messages
 From any producer with the same DB:
@@ -124,24 +127,46 @@ await bus.defer(msg, minutes_in_future=5)
 - `prevent_duplication=True` rejects enqueues with identical payload/queue/message_type already pending.
 - `keep_log=True` writes to `pgbus.message_log` after processing.
 
+## Writing in-process handlers
+- Each attempt runs inside a savepoint of the worker's transaction. If the attempt raises (including a database error on `context.shared_pg_connection`), its writes are rolled back before the retry or the dead letter, so only the successful attempt's writes commit, together with the message log entry and the removal of the message. A handler that catches a database error and returns normally still counts as failed, because the transaction is left aborted.
+- Send follow-up messages with `context.send(...)`, `context.publish(...)` and `context.defer(...)`. They run on the shared connection, so the new messages commit atomically with the handler's message and the handler never needs a second pool connection. `context.bus` is still available; calling it without `conn=` takes another connection from the pool.
+- Do not `COMMIT` or `ROLLBACK` on the shared connection.
+- Raise `NoRetryException` (from `infsystems.pgbus.bus_model`) to dead-letter a message without further attempts. This works for sub-process handlers too.
+
+## Running and stopping the host
+- `await host.start(queues)` runs until `await host.stop()` is called (or the task running it is cancelled), then returns.
+- `stop(graceful_timeout=30)` stops launching workers, closes the listener, and waits up to `graceful_timeout` seconds for handlers that are running. Handlers still running after that are cancelled: their transaction rolls back and the message stays in the queue for the next run. A sub-process handler's child is killed.
+- `async with PgBusHost(...) as host:` calls `stop()` on exit; `aclose()` is an alias for `stop()`.
+- `await host.run_until_signal(queues, graceful_timeout=30)` runs the host until SIGINT or SIGTERM and then stops it gracefully. On Windows, where the event loop cannot install signal handlers, Ctrl+C reaches the program as a cancellation or `KeyboardInterrupt`; the host is stopped gracefully as well and the interruption is re-raised.
+
+## Pool sizing
+Every worker holds one connection from the bus pool for as long as it runs. `start()` therefore raises `ValueError` unless the pool's `max_size` is larger than `len(queues) * max_workers_per_queue`; leave more headroom when the same pool also serves sends outside handlers. The listener uses its own connection outside the pool.
+
+Workers are started on demand: a notification or poll starts one worker, and a worker that finds a message starts a sibling while the queue's limit allows, so idle queues hold no connections.
+
+Every pool acquire is bounded: `PgBus(..., acquire_timeout=30)` / `PgBus.from_connection_string(..., acquire_timeout=30)` for the bus and `PgBusHostSettings.pool_acquire_timeout_seconds` for the host. When no connection becomes free in time, `PoolAcquireTimeoutError` is raised instead of waiting forever.
+
 ## Settings
 `PgBusHostSettings` (can be passed to `PgBusHost`):
 - `retry_count` (default 3): number of retries after the first failed attempt, so a message is tried `retry_count + 1` times before it moves to the dead-letter queue.
 - `retry_wait_time` (default 2): base of the exponential back-off between attempts, in seconds. The wait before retry *n* is `retry_wait_time ** n`, so the default waits 2, 4 and 8 seconds. The message stays locked, inside its transaction, while the host waits.
 - `timeout_in_minutes` (default 1, minimum 1): how long a queue may go without a notification before the host polls it anyway. This is also the worst-case latency for deferred messages and for messages requeued from the dead-letter queue, because neither sends a notification when it becomes due.
-- `max_workers_per_queue` (default 1): concurrent workers per queue.
+- `max_workers_per_queue` (default 1): the most workers a queue runs at once. Workers are added as backlog is found, up to this limit.
+- `handler_timeout_seconds` (default `None`, no limit): limit for one handler attempt. An attempt that runs longer is cancelled (its writes roll back; a sub-process handler's child is killed) and counts as a failed attempt, so it is retried and eventually dead-lettered with a `HandlerTimeoutError`.
+- `pool_acquire_timeout_seconds` (default 30): how long the host waits for a pool connection before raising `PoolAcquireTimeoutError`.
 
 Settings can also come from environment variables with the `PGBUS_` prefix, for example `PGBUS_RETRY_COUNT=5`.
 
 ## Operational notes
 - The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.
+- On start the host begins listening before it drains the existing backlog, and after the listener reconnects it polls every queue once, so messages sent in those windows do not wait for the poll interval.
 - Dead letters are stored in `pgbus.dead_letter`; `PgBusHost.move_from_dead_letter(queue_name, message_type)` requeues them (passing `None` for both moves every dead letter). Requeued messages are picked up on the next poll, within `timeout_in_minutes`.
 - The included `setup.sql` must be applied before running producers/consumers.
 
 ## Developing locally
 - Install the package in editable mode with dev extras: `python -m pip install -e .[dev]`.
 - Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
-- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite applies `setup.sql`, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Tests in `tests/test_known_issues.py` are strict `xfail`s for defects listed in `docs/DESIGN_REVIEW.md`; they fail once the defect is fixed, so remove the marker then.
+- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite applies `setup.sql`, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Besides the `pgbus` schema, the suite creates a test-only table `public.pgbus_test_side_effect`, which test handlers write to through the shared connection.
 
 ## License
 MIT. See `LICENSE`.
