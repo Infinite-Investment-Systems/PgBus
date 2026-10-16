@@ -275,3 +275,27 @@ async def test_message_sent_while_worker_sees_empty_queue_is_not_lost(bus, db, p
 
     assert raced
     assert handlers.CALLS[queue] == ["first", "second"]
+
+
+async def test_workers_grow_with_the_backlog_up_to_the_limit(bus, db, prefix):
+    """P1-16: one worker per wake-up, and each worker that finds a message starts a sibling while permits remain."""
+    queue = prefix + "siblings"
+    await register(bus, registration(queue, "concurrency_handler"))
+    for _ in range(6):
+        await bus.send(queue, "msg", payload="1")
+    three_workers = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=1,
+                                      max_workers_per_queue=3)
+
+    async with running_host(bus, db, [queue], three_workers) as host:
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=6), timeout=15)
+        # The backlog is gone, so every worker has exited.
+        assert await wait_until(lambda: _no_workers(host), timeout=5)
+        await bus.send(queue, "msg", payload="0")
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=7))
+
+    assert handlers.PEAK[queue] == 3
+    assert len(handlers.CALLS[queue]) == 7
+
+
+async def _no_workers(host):
+    return not host._puller_tasks

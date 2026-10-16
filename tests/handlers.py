@@ -74,6 +74,22 @@ async def forward_handler(context: PgBusHandlerContext, message: PgBusMessage) -
     await context.send(queue_name=message.payload, message_type="msg", payload="0.1")
 
 
+async def concurrency_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Sleeps for `payload` seconds and records the peak number of concurrent calls per queue."""
+    queue = message.queue_name
+    ACTIVE[queue] += 1
+    PEAK[queue] = max(PEAK[queue], ACTIVE[queue])
+    try:
+        await asyncio.sleep(float(message.payload))
+    finally:
+        ACTIVE[queue] -= 1
+    CALLS[queue].append(message.payload)
+
+
+ACTIVE: "collections.Counter[str]" = collections.Counter()
+PEAK: "collections.Counter[str]" = collections.Counter()
+
+
 async def _write_side_effect(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     await context.shared_pg_connection.execute(
         "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",

@@ -454,8 +454,9 @@ class PgBusHost:
 
     async def _start_worker_if_available(self, queue_name: str) -> None:
         semaphore = self._queue_semaphores[queue_name]
-        # Start as many workers as permits allow to quickly drain backlog.
-        while not self._termination_requested and not semaphore.locked():
+        # One worker per wake-up; a worker that finds a message starts a sibling while permits remain, so the
+        # number of workers (and pool connections) grows with the backlog, up to max_workers_per_queue.
+        if not self._termination_requested and not semaphore.locked():
             await self._launch_worker(queue_name)
 
     async def _launch_worker(self, queue_name: str) -> None:
@@ -568,6 +569,7 @@ class PgBusHost:
                             # fetch the top row and lock, skip it is locked by another session and go to the next
                             message = await self._pull_and_lock(channel, conn)
                             if message:
+                                await self._start_worker_if_available(channel)
                                 await self._handle_with_retries(message, conn)
                     except _RetryAbandoned:
                         # Rolled back: the message stays in the queue for the next host.
