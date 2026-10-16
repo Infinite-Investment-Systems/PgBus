@@ -1,4 +1,5 @@
-from infsystems.pgbus.bus_model import NoRetryException,PgBusRegistration,PgBusHostSettings,PgBusMessage
+from infsystems.pgbus.bus_model import (HandlerTimeoutError, NoRetryException, PgBusRegistration, PgBusHostSettings,
+                                        PgBusMessage)
 import infsystems.pgbus.pgbus_listener as pgbus_listener
 from infsystems.pgbus.PgBusSubProcessFork import PgBusSubProcessFork
 from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
@@ -13,7 +14,13 @@ import contextlib
 import asyncpg
 import uuid6
 import signal
+import sys
 import traceback
+
+if sys.version_info < (3, 11, 0):
+    from async_timeout import timeout as _timeout
+else:
+    from asyncio import timeout as _timeout
 
 class PgBusHost:
     def __init__(self,
@@ -480,6 +487,22 @@ class PgBusHost:
             await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
             raise
 
+    async def _process_message_with_timeout(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
+        limit = self._setting.handler_timeout_seconds
+        if not limit:
+            await self._process_message(message, conn)
+            return
+        try:
+            async with _timeout(limit) as cm:
+                await self._process_message(message, conn)
+        except asyncio.TimeoutError as ex:
+            expired = cm.expired() if callable(cm.expired) else cm.expired
+            if not expired:
+                raise  # the handler's own TimeoutError, not ours
+            raise HandlerTimeoutError(
+                f'Handler for message {message.key} ({message.message_type}@{message.queue_name}) '
+                f'did not finish within {limit} s') from ex
+
     async def _handle_with_retries(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
         max_num_attempts = 1 if not self._setting.retry_count else self._setting.retry_count + 1
         attempt = 0
@@ -487,7 +510,7 @@ class PgBusHost:
             attempt += 1
             try:
                 async with self._attempt_savepoint(conn):
-                    await self._process_message(message.model_copy(deep=True), conn)
+                    await self._process_message_with_timeout(message.model_copy(deep=True), conn)
             except (NoRetryException, NotImplementedError):
                 await self._move_to_dead_letter(message, traceback.format_exc(), conn)
                 return

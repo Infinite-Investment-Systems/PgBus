@@ -61,6 +61,13 @@ async def slow_handler(context: PgBusHandlerContext, message: PgBusMessage) -> N
     CALLS[message.queue_name].append("done")
 
 
+async def db_hang_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Writes a row, then blocks in a long query on the shared connection."""
+    CALLS[message.queue_name].append(message.payload)
+    await _write_side_effect(context, message)
+    await context.shared_pg_connection.execute("SELECT pg_sleep(60)")
+
+
 async def _write_side_effect(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     await context.shared_pg_connection.execute(
         "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",
@@ -86,6 +93,13 @@ async def sub_raise_handler(context: PgBusHandlerContext, message: PgBusMessage)
 async def sub_exit_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     _touch(message.payload, "exit")
     os._exit(3)
+
+
+async def sub_tick_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Appends a line every 0.2 s for a minute, so the test can tell whether the child is still alive."""
+    for _ in range(300):
+        _touch(message.payload, "tick")
+        await asyncio.sleep(0.2)
 
 
 async def sub_no_retry_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:

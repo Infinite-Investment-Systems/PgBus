@@ -43,6 +43,9 @@ class PgBusHostSettings(BaseSettings):
     retry_wait_time: float = Field(default=2)
     timeout_in_minutes: int = Field(default=1)
     max_workers_per_queue: int = Field(default=1)
+    # Per-attempt limit for a handler, in seconds. An attempt that runs longer is cancelled (a sub-process
+    # handler's child is killed) and counts as a retryable failure. None means no limit.
+    handler_timeout_seconds: float | None = Field(default=None, gt=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_RETRY_COUNT) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_",
@@ -56,3 +59,7 @@ class NoRetryException(Exception):
     def __init__(self, message):
         self.message = message
         super().__init__(self.message)
+
+
+class HandlerTimeoutError(TimeoutError):
+    """A handler attempt exceeded PgBusHostSettings.handler_timeout_seconds."""
