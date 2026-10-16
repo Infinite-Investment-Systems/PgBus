@@ -557,6 +557,7 @@ class PgBusHost:
             await asyncio.wait_for(self._stopping.wait(), timeout=delay)
 
     async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
+        exited_normally = False
         try:
             async with self._pool_connection() as conn:
                 # looping to process all the existing messages in the queue
@@ -575,10 +576,16 @@ class PgBusHost:
                         # Rolled back: the message stays in the queue for the next host.
                         return
                     if not message and not self._wake_pending.get(channel, False):
+                        exited_normally = True
                         return
         finally:
             if semaphore:
                 semaphore.release()
+                # A notification during the awaits after the wake check above (returning the connection to the
+                # pool) found the permit still held and launched nothing; use the freed permit for it now. Any
+                # later notification finds the permit free and launches a worker itself.
+                if exited_normally and self._wake_pending.get(channel, False) and not self._termination_requested:
+                    await self._start_worker_if_available(channel)
 
 
 class _RetryAbandoned(Exception):

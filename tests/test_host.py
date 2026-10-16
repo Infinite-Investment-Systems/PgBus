@@ -1,5 +1,6 @@
 """Consumer side: PgBusHost processing, retries, dead-lettering, subprocess handlers, stop, reconnect."""
 import asyncio
+import contextlib
 import logging
 
 from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage
@@ -299,3 +300,31 @@ async def test_workers_grow_with_the_backlog_up_to_the_limit(bus, db, prefix):
 
 async def _no_workers(host):
     return not host._puller_tasks
+
+
+async def test_notification_while_exiting_worker_releases_its_connection_is_not_lost(bus, db, prefix):
+    """P1-2: a NOTIFY arriving after the worker's final wake check, while it still holds its permit, is not lost."""
+    queue = prefix + "lateexit"
+    await register(bus, registration(queue, "ok_handler"))
+    slow_poll = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+    original_connection = bus.connection
+    raced = False
+
+    @contextlib.asynccontextmanager
+    async def connection_that_pauses_on_exit(*args, **kwargs):
+        nonlocal raced
+        async with original_connection(*args, **kwargs) as conn:
+            yield conn
+            if handlers.CALLS[queue] == ["first"] and not raced:
+                raced = True
+                # The worker has passed its wake check and is returning its connection, permit still held.
+                await bus.send(queue, "msg", payload="second", conn=db)
+                await asyncio.sleep(1)
+
+    bus.connection = connection_that_pauses_on_exit
+    async with running_host(bus, db, [queue], slow_poll):
+        await bus.send(queue, "msg", payload="first")
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=2), timeout=10)
+
+    assert raced
+    assert handlers.CALLS[queue] == ["first", "second"]
