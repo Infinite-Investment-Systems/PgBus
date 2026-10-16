@@ -74,10 +74,15 @@ class PgBusHost:
             attr = getattr(module, attr_name)
             return attr
 
-    async def _get_registration_for_message(self, message: PgBusMessage) -> PgBusRegistration:
+    def _pool_connection(self):
+        return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
+
+    async def _get_registration_for_message(self, message: PgBusMessage,
+                                            conn: asyncpg.connection.Connection | None = None) -> PgBusRegistration:
         map_key = PgBus.get_registration_map_key(message.queue_name, message.message_type)
         if map_key not in self._bus.registration_map:
-            await self._bus.build_registration_map()
+            # On the worker's own connection: a worker never needs a second pool connection.
+            await self._bus.build_registration_map(conn)
             if map_key not in self._bus.registration_map:
                 raise NoRetryException(f'The message_type@queue_name "{map_key}" is not registered!')
         return self._bus.registration_map[map_key]
@@ -86,7 +91,7 @@ class PgBusHost:
         self._logger.debug('Processing message %s (%s@%s, correlation key %s)',
                            message.key, message.message_type, message.queue_name, message.correlation_key)
 
-        registration = await self._get_registration_for_message(message)
+        registration = await self._get_registration_for_message(message, conn)
 
         if registration.run_as_subprocess:
             context = PgBusHandlerContext(setting=self._setting)
@@ -185,7 +190,7 @@ class PgBusHost:
                                   conn: asyncpg.connection.Connection,
                                   error_message: str|None = None):
 
-        registration = await self._get_registration_for_message(message)
+        registration = await self._get_registration_for_message(message, conn)
 
         if not registration.keep_log:
             return
@@ -230,7 +235,7 @@ class PgBusHost:
                                     queue_name: str | None,
                                     message_type: str | None):
 
-        async with self._bus.pool.acquire() as conn:
+        async with self._pool_connection() as conn:
             async with conn.transaction():
                 await conn.execute(
                     """INSERT INTO pgbus.message(
@@ -297,7 +302,7 @@ class PgBusHost:
             raise ValueError(('The handler_function should include an async method with the following parameters: '
                               'context: PgHandlerContext, message: PgBusMessage'))
 
-        async with self._bus.pool.acquire() as conn:
+        async with self._pool_connection() as conn:
             await conn.execute(
                 """INSERT INTO pgbus.registration
                         (queue_name, message_type, topic_name, description, handler_function, 
@@ -317,7 +322,8 @@ class PgBusHost:
             self._logger.debug(f'Registration for {registration.queue_name} completed!')
 
     async def _remove_unregistered_queue(self, queue_list: list[str]):
-        await self._bus.build_registration_map()
+        async with self._pool_connection() as conn:
+            await self._bus.build_registration_map(conn)
 
         for queue_name in queue_list[:]:
             found = False
@@ -360,6 +366,7 @@ class PgBusHost:
         self._logger.info(f'Starting the listeners for {queue_list} queues.')
 
         workers_per_queue = max(1, self._setting.max_workers_per_queue)
+        self._check_pool_size(len(queue_list), workers_per_queue)
         self._queue_semaphores = {q: asyncio.Semaphore(workers_per_queue) for q in queue_list}
         self._wake_pending = {q: False for q in queue_list}
 
@@ -398,6 +405,17 @@ class PgBusHost:
             else:
                 # start() failed or was cancelled: do not leave workers running behind the caller's back.
                 await self._cancel_workers()
+
+    def _check_pool_size(self, queue_count: int, workers_per_queue: int) -> None:
+        total_workers = queue_count * workers_per_queue
+        pool_max_size = self._bus.pool.get_max_size()
+        if total_workers >= pool_max_size:
+            raise ValueError(
+                f'{queue_count} queue(s) x max_workers_per_queue={workers_per_queue} = {total_workers} workers, '
+                f'but the pool max_size is {pool_max_size}. Each worker holds one pool connection for as long as '
+                f'it runs, so the pool needs more connections than workers (max_size of at least '
+                f'{total_workers + 1}, more if the same pool also serves sends outside handlers). '
+                f'Enlarge the pool or lower max_workers_per_queue.')
 
     async def _cancel_workers(self) -> None:
         tasks = [t for t in self._puller_tasks if not t.done()]
@@ -539,7 +557,7 @@ class PgBusHost:
 
     async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
         try:
-            async with self._bus.pool.acquire() as conn:
+            async with self._pool_connection() as conn:
                 # looping to process all the existing messages in the queue
                 while not self._termination_requested:
                     # Any notification from here on is either visible to the pull below or seen in the check

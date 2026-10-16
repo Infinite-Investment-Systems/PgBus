@@ -1,27 +1,62 @@
+import asyncio
+import contextlib
 import uuid6
 import logging
 import logging.handlers
 import asyncpg
-from infsystems.pgbus.bus_model import PgBusRegistration,PgBusMessage
+from typing import AsyncIterator
+from infsystems.pgbus.bus_model import PgBusRegistration, PgBusMessage, PoolAcquireTimeoutError
 from infsystems.pgbus.BaseBus import BasePgBus
+
+_DEFAULT = object()
 
 
 class PgBus(BasePgBus):
     """
     Implementation of the BasePgBus
     """
-    def __init__(self, pg_pool: asyncpg.Pool):
+    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30):
+        """
+        Args:
+            pg_pool: The asyncpg pool used whenever a call is made without conn=.
+            acquire_timeout: Seconds to wait for a free pool connection before raising PoolAcquireTimeoutError;
+                             None waits forever.
+        """
         self.pool = pg_pool
+        self.acquire_timeout = acquire_timeout
         self._logger = logging.getLogger(__name__)
 
         self.registration_map: dict[str, PgBusRegistration] = dict()
+
+    async def acquire(self, timeout: float | None = _DEFAULT) -> asyncpg.connection.Connection:
+        """Acquire a pool connection, raising PoolAcquireTimeoutError instead of waiting forever."""
+        if timeout is _DEFAULT:
+            timeout = self.acquire_timeout
+        try:
+            return await self.pool.acquire(timeout=timeout)
+        except asyncio.TimeoutError as ex:
+            raise PoolAcquireTimeoutError(
+                f'No connection became free in the PgBus pool within {timeout} s '
+                f'(max_size={self.pool.get_max_size()}). Every connection is probably held: each host worker '
+                f'keeps one for as long as it runs, so a handler that calls the bus without conn= needs a '
+                f'second one. Use context.send/publish/defer, or enlarge the pool.') from ex
+
+    @contextlib.asynccontextmanager
+    async def connection(self, timeout: float | None = _DEFAULT) -> AsyncIterator[asyncpg.connection.Connection]:
+        """`async with bus.connection() as conn:` acquires with the acquire timeout and releases afterwards."""
+        conn = await self.acquire(timeout)
+        try:
+            yield conn
+        finally:
+            await self.pool.release(conn)
 
     @classmethod
     async def from_connection_string(cls,
                                      connection_string: str,
                                      pool_name: str = 'PgBus-Pool',
                                      min_pool_size: int  = 1,
-                                     max_pool_size: int  = 10) -> "PgBus":
+                                     max_pool_size: int  = 10,
+                                     acquire_timeout: float | None = 30) -> "PgBus":
         """
         Factory method to create an instance of this class with connection string
         Alternative is to construct with an injected asyncpg.Pool instance.
@@ -30,6 +65,7 @@ class PgBus(BasePgBus):
             pool_name: Name of the connection pool
             min_pool_size: Minimum number of connections in the pool
             max_pool_size: Maximum number of connections in the pool
+            acquire_timeout: Seconds to wait for a free pool connection; None waits forever
         Returns:
             An instance of PgBus
         """
@@ -38,7 +74,7 @@ class PgBus(BasePgBus):
                                          server_settings={'application_name': f'{pool_name}'},
                                          min_size=min_pool_size,
                                          max_size=max_pool_size)
-        self = cls(pg_pool=pool)
+        self = cls(pg_pool=pool, acquire_timeout=acquire_timeout)
         return self
 
     async def publish(self,
@@ -51,7 +87,7 @@ class PgBus(BasePgBus):
 
         needs_new_conn = not conn
         if needs_new_conn:
-            conn = await self.pool.acquire()
+            conn = await self.acquire()
         try:
             stmt = """SELECT queue_name, message_type
                         FROM pgbus.registration
@@ -112,11 +148,12 @@ class PgBus(BasePgBus):
         self._logger.debug(f"message has been pushed to {message.message_type}@{message.queue_name}"
                            f"with key {message.key}")
 
-    async def _get_registration(self, queue_name: str, message_type: str) -> PgBusRegistration:
+    async def _get_registration(self, queue_name: str, message_type: str,
+                                conn: asyncpg.connection.Connection | None = None) -> PgBusRegistration:
         map_key = self.get_registration_map_key(queue_name, message_type)
         if map_key not in self.registration_map:
             # If the new queue has been registered on a different endpoint, we will requery to catch up.
-            await self.build_registration_map()
+            await self.build_registration_map(conn)
             if map_key not in self.registration_map:
                 raise ValueError(f'message_type@queue_name of {map_key} has not been registered yet!')
         return self.registration_map[map_key]
@@ -126,16 +163,23 @@ class PgBus(BasePgBus):
     async def send(self, queue_name: str, message_type: str, payload: str, priority: int|None = 0,
                    correlation_key: str|None = None,
                    conn: asyncpg.connection.Connection|None = None) -> bool:
-        reg = await self._get_registration(queue_name, message_type)
+        needs_new_conn = not conn
+        if needs_new_conn:
+            conn = await self.acquire()
+
+        # Look the registration up on the same connection, so a send never holds two pool connections.
+        try:
+            reg = await self._get_registration(queue_name, message_type, conn)
+        except BaseException:
+            if needs_new_conn:
+                await self.pool.release(conn)
+            raise
 
         if not reg.is_active:
             self._logger.warning(f'message_type of {reg.message_type} for {reg.queue_name} queue is not active!')
 
-        needs_new_conn = not conn
-        if needs_new_conn:
-            conn = await self.pool.acquire()
-
         try:
+
 
             if reg.prevent_duplication and await self._find_duplicates(
                     queue_name=queue_name,
@@ -181,11 +225,11 @@ class PgBus(BasePgBus):
                     conn: asyncpg.connection.Connection = None) -> bool:
         needs_new_conn = not conn
         if needs_new_conn:
-            conn = await self.pool.acquire()
+            conn = await self.acquire()
         try:
             async with conn.transaction():
 
-                reg = await self._get_registration(message.queue_name, message.message_type)
+                reg = await self._get_registration(message.queue_name, message.message_type, conn)
 
                 if reg.prevent_duplication and await self._find_duplicates(
                         queue_name=message.queue_name,
@@ -221,15 +265,19 @@ class PgBus(BasePgBus):
     def get_registration_map_key(queue_name, message_type):
         return f'{message_type}@{queue_name}'
 
-    async def build_registration_map(self):
+    async def build_registration_map(self, conn: asyncpg.connection.Connection | None = None):
+        """Reload the registration cache, on `conn` when given, otherwise on a pool connection."""
         stmt = f"""SELECT *
                 FROM pgbus.registration"""
-        async with self.pool.acquire() as conn:
+        if conn is None:
+            async with self.connection() as pooled:
+                rows = await pooled.fetch(stmt)
+        else:
             rows = await conn.fetch(stmt)
-            for row in rows:
-                reg = PgBusRegistration(**row)
-                key = self.get_registration_map_key(reg.queue_name, reg.message_type)
-                self.registration_map[key] = reg
+        for row in rows:
+            reg = PgBusRegistration(**row)
+            key = self.get_registration_map_key(reg.queue_name, reg.message_type)
+            self.registration_map[key] = reg
         self._logger.debug(f'Loaded {len(rows)} registered queues.')
 
     async def _find_duplicates(self,

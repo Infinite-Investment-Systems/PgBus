@@ -46,6 +46,8 @@ class PgBusHostSettings(BaseSettings):
     # Per-attempt limit for a handler, in seconds. An attempt that runs longer is cancelled (a sub-process
     # handler's child is killed) and counts as a retryable failure. None means no limit.
     handler_timeout_seconds: float | None = Field(default=None, gt=0)
+    # Seconds the host waits for a free pool connection before raising PoolAcquireTimeoutError; None waits forever.
+    pool_acquire_timeout_seconds: float | None = Field(default=30, gt=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_RETRY_COUNT) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_",
@@ -63,3 +65,7 @@ class NoRetryException(Exception):
 
 class HandlerTimeoutError(TimeoutError):
     """A handler attempt exceeded PgBusHostSettings.handler_timeout_seconds."""
+
+
+class PoolAcquireTimeoutError(TimeoutError):
+    """No connection became free in the PgBus pool within the acquire timeout."""

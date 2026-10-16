@@ -68,6 +68,12 @@ async def db_hang_handler(context: PgBusHandlerContext, message: PgBusMessage) -
     await context.shared_pg_connection.execute("SELECT pg_sleep(60)")
 
 
+async def forward_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Sends a 0.1 s slow_handler message to the queue named by the payload, without passing conn=."""
+    CALLS[message.queue_name].append(message.payload)
+    await context.send(queue_name=message.payload, message_type="msg", payload="0.1")
+
+
 async def _write_side_effect(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     await context.shared_pg_connection.execute(
         "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",
