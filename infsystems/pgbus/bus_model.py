@@ -42,11 +42,10 @@ class PgBusHostSettings(BaseSettings):
     retry_count: int = Field(default=3)
     retry_wait_time: float = Field(default=2)
     timeout_in_minutes: int = Field(default=1)
-    handler_object_cached_duration: int = Field(default=0)
     max_workers_per_queue: int = Field(default=1)
 
-    model_config = SettingsConfigDict(env_file_encoding='utf-8',
-                                      env_prefix="",
+    # Only PGBUS_-prefixed environment variables (e.g. PGBUS_RETRY_COUNT) override these defaults.
+    model_config = SettingsConfigDict(env_prefix="PGBUS_",
                                       case_sensitive=False)
 
 
