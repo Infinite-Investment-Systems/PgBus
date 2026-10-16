@@ -19,6 +19,8 @@ from tests import handlers
 load_dotenv(find_dotenv())
 POSTGRES_URL = os.getenv("POSTGRES_URL")
 SETUP_SQL = pathlib.Path(__file__).resolve().parents[1] / "infsystems" / "pgbus" / "database" / "setup.sql"
+# Test-only table that handlers write to through the shared connection, to observe what commits.
+SIDE_EFFECT_SQL = "CREATE TABLE IF NOT EXISTS public.pgbus_test_side_effect (queue_name TEXT NOT NULL, payload TEXT)"
 
 
 def pytest_collection_modifyitems(config, items):
@@ -39,6 +41,7 @@ def database_schema():
         conn = await asyncpg.connect(POSTGRES_URL)
         try:
             await conn.execute(SETUP_SQL.read_text())
+            await conn.execute(SIDE_EFFECT_SQL)
         finally:
             await conn.close()
 
@@ -57,8 +60,9 @@ async def db(prefix):
     try:
         yield conn
     finally:
-        for table in ("message", "dead_letter", "message_log", "registration"):
-            await conn.execute(f"DELETE FROM pgbus.{table} WHERE queue_name LIKE $1", prefix + "%")
+        for table in ("pgbus.message", "pgbus.dead_letter", "pgbus.message_log", "pgbus.registration",
+                      "public.pgbus_test_side_effect"):
+            await conn.execute(f"DELETE FROM {table} WHERE queue_name LIKE $1", prefix + "%")
         for queue in [q for q in handlers.CALLS if q.startswith(prefix)]:
             del handlers.CALLS[queue]
         await conn.close()
@@ -92,8 +96,12 @@ async def register(bus: PgBus, *regs: PgBusRegistration) -> None:
 
 
 async def count(db: asyncpg.Connection, table: str, queue: str, expected: int | None = None) -> int | bool:
-    """Row count for one queue; with `expected`, whether the count equals it (handy inside wait_until)."""
-    n = await db.fetchval(f"SELECT count(*) FROM pgbus.{table} WHERE queue_name = $1", queue)
+    """Row count for one queue; with `expected`, whether the count equals it (handy inside wait_until).
+
+    `table` is a pgbus table name, or a schema-qualified one such as public.pgbus_test_side_effect.
+    """
+    table = table if "." in table else f"pgbus.{table}"
+    n = await db.fetchval(f"SELECT count(*) FROM {table} WHERE queue_name = $1", queue)
     return n if expected is None else n == expected
 
 

@@ -119,16 +119,77 @@ async def test_subprocess_that_exits_without_raising_is_not_a_success(bus, db, p
     assert "exited with code 3" in error
 
 
-async def test_worker_failure_is_logged_with_the_queue_name(bus, db, prefix, settings, caplog):
-    """P0-11: an exception escaping the worker loop is logged by the done-callback.
-
-    The trigger is P0-1: a DB error on the shared connection aborts the transaction, so dead-lettering fails too.
-    """
+async def test_db_error_in_handler_ends_in_dead_letter(bus, db, prefix, settings):
+    """P0-1: a DB error on the shared connection is retried and dead-lettered instead of poisoning the transaction."""
     queue = prefix + "dberr"
     await register(bus, registration(queue, "db_error_handler"))
-    caplog.set_level(logging.ERROR, logger="infsystems.pgbus.PgBusHost")
 
     async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=10)
+        await bus.send(queue, "msg", payload="y")  # the queue is not blocked
+        assert await wait_until(lambda: count(db, "dead_letter", queue, expected=2), timeout=10)
+
+    attempts = settings.retry_count + 1
+    assert handlers.CALLS[queue] == ["x"] * attempts + ["y"] * attempts
+    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1 LIMIT 1", queue)
+    assert "DivisionByZeroError" in error
+    assert await count(db, "message", queue) == 0
+    assert await count(db, "message_log", queue) == 2
+
+
+async def test_failed_attempt_writes_never_commit(bus, db, prefix, settings):
+    """P0-1: rows written through the shared connection by failing attempts are rolled back."""
+    queue = prefix + "partial"
+    await register(bus, registration(queue, "write_then_fail_handler"))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "dead_letter", queue))
+
+    assert len(handlers.CALLS[queue]) == settings.retry_count + 1
+    assert await count(db, "public.pgbus_test_side_effect", queue) == 0
+    assert await count(db, "message", queue) == 0
+
+
+async def test_only_the_successful_attempt_commits(bus, db, prefix, settings):
+    """P0-1: when a retry succeeds, the earlier failed attempt's writes do not commit with it."""
+    queue = prefix + "retryok"
+    await register(bus, registration(queue, "write_then_fail_once_handler"))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "message_log", queue))
+
+    assert handlers.CALLS[queue] == ["x", "x"]
+    assert await count(db, "public.pgbus_test_side_effect", queue) == 1
+    assert await count(db, "dead_letter", queue) == 0
+
+
+async def test_swallowed_db_error_is_a_failed_attempt(bus, db, prefix, settings):
+    """P0-1: a handler that hides a DB error cannot leave the worker transaction aborted."""
+    queue = prefix + "swallow"
+    await register(bus, registration(queue, "swallowed_db_error_handler"))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "dead_letter", queue))
+
+    assert len(handlers.CALLS[queue]) == settings.retry_count + 1
+    assert await count(db, "message", queue) == 0
+
+
+async def test_worker_failure_is_logged_with_the_queue_name(bus, db, prefix, settings, caplog):
+    """P0-11: an exception escaping the worker loop is logged by the done-callback."""
+    queue = prefix + "workerfail"
+    await register(bus, registration(queue, "ok_handler"))
+    caplog.set_level(logging.ERROR, logger="infsystems.pgbus.PgBusHost")
+
+    async with running_host(bus, db, [queue], settings) as host:
+        async def broken_pull(*args, **kwargs):
+            raise RuntimeError("pull failed")
+
+        host._pull_and_lock = broken_pull
         await bus.send(queue, "msg", payload="x")
 
         async def logged():

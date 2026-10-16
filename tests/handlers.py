@@ -28,6 +28,36 @@ async def db_error_handler(context: PgBusHandlerContext, message: PgBusMessage) 
     await context.shared_pg_connection.execute("SELECT 1/0")
 
 
+async def write_then_fail_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Writes a row through the shared connection, then raises; the row must never commit."""
+    CALLS[message.queue_name].append(message.payload)
+    await _write_side_effect(context, message)
+    raise ValueError("write_then_fail_handler fails after writing")
+
+
+async def write_then_fail_once_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Writes a row on every attempt but fails only the first; exactly one row must commit."""
+    CALLS[message.queue_name].append(message.payload)
+    await _write_side_effect(context, message)
+    if len(CALLS[message.queue_name]) == 1:
+        raise ValueError("first attempt fails after writing")
+
+
+async def swallowed_db_error_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    """Catches a database error and returns normally, leaving the transaction aborted."""
+    CALLS[message.queue_name].append(message.payload)
+    try:
+        await context.shared_pg_connection.execute("SELECT 1/0")
+    except Exception:
+        pass
+
+
+async def _write_side_effect(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    await context.shared_pg_connection.execute(
+        "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",
+        message.queue_name, message.payload)
+
+
 # Subprocess handlers cannot share memory with the test, so they append a line to the file named by the payload.
 
 def _touch(path: str, line: str) -> None:

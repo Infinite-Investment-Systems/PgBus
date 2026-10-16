@@ -343,49 +343,78 @@ class PgBusHost:
         if exception is not None:
             self._logger.error('Worker for queue %s failed', queue_name, exc_info=exception)
 
+    @contextlib.asynccontextmanager
+    async def _attempt_savepoint(self, conn: asyncpg.connection.Connection):
+        """Run one handler attempt inside a savepoint of the worker's transaction.
+
+        A failed attempt rolls back only its own writes, so the outer transaction stays usable for the
+        message log, the dead letter and the delete, and a failed attempt's partial writes never commit.
+        """
+        await conn.execute('SAVEPOINT pgbus_handler_attempt')
+        try:
+            yield
+        except asyncio.CancelledError:
+            # The worker is being torn down; the outer transaction rolls back everything.
+            raise
+        except BaseException:
+            await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
+            raise
+        try:
+            await conn.execute('RELEASE SAVEPOINT pgbus_handler_attempt')
+        except asyncpg.PostgresError:
+            # The handler swallowed a database error, leaving the transaction aborted: treat it as a failure.
+            await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
+            raise
+
+    async def _handle_with_retries(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
+        max_num_attempts = 1 if not self._setting.retry_count else self._setting.retry_count + 1
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                async with self._attempt_savepoint(conn):
+                    await self._process_message(message.model_copy(deep=True), conn)
+            except (NoRetryException, NotImplementedError):
+                await self._move_to_dead_letter(message, traceback.format_exc(), conn)
+                return
+            except asyncio.CancelledError:
+                self._logger.warning('Handling of message %s (%s@%s) was cancelled; it was rolled back',
+                                     message.key, message.message_type, message.queue_name)
+                raise
+            except Exception as ex:
+                if attempt >= max_num_attempts:
+                    await self._move_to_dead_letter(message, traceback.format_exc(), conn)
+                    return
+                self._logger.warning('Attempt #%d for message %s failed: %s', attempt, message.key, ex, exc_info=True)
+                if self._termination_requested:
+                    self._logger.warning('Termination has been requested, returning.')
+                    raise _RetryAbandoned()
+                await asyncio.sleep(self._setting.retry_wait_time ** attempt)
+                continue
+
+            await self._add_to_message_log(message, conn)
+            await self._delete_message(message, conn)
+            return
+
     async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
         try:
             async with self._bus.pool.acquire() as conn:
                 # looping to process all the existing messages in the queue
                 while not self._termination_requested:
-                    async with conn.transaction():
-
-                        # fetch the top row and lock, skip it is locked by another session and go to the next
-                        message = await self._pull_and_lock(channel, conn)
-
-                        if not message:
-                            return
-
-                        max_num_attempts = 1 if not self._setting.retry_count else self._setting.retry_count + 1
-                        attempt = 0
-                        while True:
-                            attempt += 1
-                            try:
-                                message_copy = message.model_copy(deep=True)
-
-                                await self._process_message(message_copy, conn)
-                                await self._add_to_message_log(message, conn)
-                                await self._delete_message(message, conn)
-
-                                # successful completion of message processing, break the retry loop and go back to
-                                # the outer loop to process more messages
-                                break
-                            except NoRetryException:
-                                await self._move_to_dead_letter(message, traceback.format_exc(), conn)
-                                break
-                            except NotImplementedError:
-                                await self._move_to_dead_letter(message, traceback.format_exc(), conn)
-                                break
-                            except Exception as ex:
-                                if attempt == max_num_attempts:
-                                    await self._move_to_dead_letter(message, traceback.format_exc(), conn)
-                                    break
-                                else:
-                                    self._logger.exception(f"Attempt #{attempt} failed: {str(ex)}", exc_info=True)
-                                    if self._termination_requested:
-                                        self._logger.warning('Termination has been requested, returning.')
-                                        return
-                                    await asyncio.sleep(self._setting.retry_wait_time ** attempt)
+                    try:
+                        async with conn.transaction():
+                            # fetch the top row and lock, skip it is locked by another session and go to the next
+                            message = await self._pull_and_lock(channel, conn)
+                            if not message:
+                                return
+                            await self._handle_with_retries(message, conn)
+                    except _RetryAbandoned:
+                        # Rolled back: the message stays in the queue for the next host.
+                        return
         finally:
             if semaphore:
                 semaphore.release()
+
+
+class _RetryAbandoned(Exception):
+    """Raised inside the worker transaction to roll it back when a retry is abandoned because of stop()."""
