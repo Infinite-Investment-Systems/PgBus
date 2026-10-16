@@ -29,7 +29,6 @@ dependencies = [
     "pydantic-settings>=2.10.0",
     "uuid6>=2024.1.12",
     "psutil>=5.9",
-    "python-dotenv>=1.0.0",
     "async-timeout>=4.0; python_version < '3.11'",
 ]
 

@@ -6,8 +6,9 @@ import traceback
 from pydoc import locate
 from infsystems.pgbus.PgBusHandlerContext import *
 import asyncio
-from dotenv import load_dotenv
 from infsystems.pgbus.bus_model import PgBusMessage
+
+logger = logging.getLogger(__name__)
 
 
 class NoRetryException(Exception):
@@ -53,9 +54,10 @@ class PgBusSubProcessFork:
             process.start()
 
             # Wait for the process to complete using an executor to avoid blocking the asyncio event loop
-            await asyncio.get_event_loop().run_in_executor(None, process.join)
+            await asyncio.get_running_loop().run_in_executor(None, process.join)
             listener.stop()
 
+            exit_code = process.exitcode
             exception = None
             try:
                 exception = exception_queue.get(timeout=1)
@@ -68,8 +70,14 @@ class PgBusSubProcessFork:
                     process.terminate()
                     if process.is_alive():
                         process.kill()
-                except Exception as ex:
-                    print(ex)
+                except Exception:
+                    logger.debug('Failed to terminate sub-process %s', process.name, exc_info=True)
+
+            # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
+            # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
+            if exit_code != 0:
+                raise RuntimeError(
+                    f'Sub-process {process.name} exited with code {exit_code}') from exception
 
             if exception:
                 raise exception
@@ -79,13 +87,7 @@ class PgBusSubProcessFork:
         while True:
             try:
                 queue.get(True, 0.1)
-            except Exception as ex:
-                print(ex)
-                # try:
-                #     queue.cancel_join_thread()
-                # except Exception as ex2:
-                #     print(ex2)
-                #     pass
+            except Exception:
                 return
 
     @staticmethod
@@ -94,7 +96,6 @@ class PgBusSubProcessFork:
                          handler_function: str,
                          logger_queue: multiprocessing.Queue,
                          exception_queue: multiprocessing.Queue):
-        load_dotenv()
         _logger = logging.getLogger('infinite.PgBus')
         _logger.info(f'Running {handler_function} in a sub-process....')
         try:
