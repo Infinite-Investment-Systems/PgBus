@@ -106,10 +106,12 @@ class PgBusHost:
 
     async def stop(self):
         self._termination_requested = True
-        for t in self._puller_tasks:
+        # Done-callbacks remove tasks from _puller_tasks while we await, so work on a snapshot.
+        tasks = list(self._puller_tasks)
+        for t in tasks:
             if not t.done():
                 t.cancel()
-        for t in self._puller_tasks:
+        for t in tasks:
             with contextlib.suppress(asyncio.CancelledError):
                 await t
         self._puller_tasks = []
@@ -329,18 +331,32 @@ class PgBusHost:
     async def _start_worker_if_available(self, queue_name: str) -> None:
         semaphore = self._queue_semaphores[queue_name]
         # Start as many workers as permits allow to quickly drain backlog.
-        while not semaphore.locked():
+        while not self._termination_requested and not semaphore.locked():
             await self._launch_worker(queue_name)
 
     async def _launch_worker(self, queue_name: str) -> None:
+        if self._termination_requested:
+            return
         semaphore = self._queue_semaphores[queue_name]
         await semaphore.acquire()
+        if self._termination_requested:
+            semaphore.release()
+            return
         task = asyncio.create_task(
             self._process_messages(queue_name, semaphore),
             name=f"PgBusHost.{queue_name}"
         )
         self._puller_tasks.append(task)
-        task.add_done_callback(lambda t: self._puller_tasks.remove(t) if t in self._puller_tasks else None)
+        task.add_done_callback(lambda t: self._on_worker_done(t, queue_name))
+
+    def _on_worker_done(self, task: asyncio.Task, queue_name: str) -> None:
+        if task in self._puller_tasks:
+            self._puller_tasks.remove(task)
+        if task.cancelled():
+            return
+        exception = task.exception()
+        if exception is not None:
+            self._logger.error('Worker for queue %s failed', queue_name, exc_info=exception)
 
     async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
         try:
