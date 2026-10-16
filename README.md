@@ -130,4 +130,7 @@ await bus.defer(msg, minutes_in_future=5)
 - Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
 
 ## License
-MIT
+MIT. See `LICENSE`.
+
+## Third-party notices
+`infsystems/pgbus/pgbus_listener.py` is derived from [asyncpg-listen](https://github.com/anna-money/asyncpg-listen) (MIT, Copyright (c) 2021 Yury Pliner). See `THIRD_PARTY_NOTICES.md`.
