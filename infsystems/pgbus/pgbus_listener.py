@@ -199,14 +199,18 @@ class NotificationListener:
                 finally:
                     await asyncio.shield(connection.close())
             except Exception:
-                logger.exception(f"Connection was lost or not established - attempted {failed_connect_attempts} times....")
-                backoff = self._reconnect_delay * (2 ** (failed_connect_attempts - 1))
+                # Retry forever: giving up would take the whole host down during a failover or maintenance window.
+                backoff = self._reconnect_delay * (2 ** min(failed_connect_attempts - 1, 10))
                 backoff = min(backoff, 60)
                 backoff *= random.uniform(0.5, 1.5)
+                logger.error(
+                    "Listener connection was lost or not established (attempt %d); retrying in %.1f s",
+                    failed_connect_attempts,
+                    backoff,
+                    exc_info=True,
+                )
                 await asyncio.sleep(backoff)
                 failed_connect_attempts += 1
-                if failed_connect_attempts > 10:
-                    raise Exception("Too many failed connection attempts")
 
     @staticmethod
     def _get_push_callback(queue: "asyncio.Queue[Notification]") -> Callable[[Any, Any, Any, Any], None]:
