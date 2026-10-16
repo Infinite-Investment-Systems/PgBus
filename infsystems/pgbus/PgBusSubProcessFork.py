@@ -74,14 +74,15 @@ class PgBusSubProcessFork:
                 except Exception:
                     logger.debug('Failed to terminate sub-process %s', process.name, exc_info=True)
 
+            # A handler that raised reports its exception on the queue (and the child then exits non-zero);
+            # surface that exception unchanged.
+            if exception:
+                raise exception
+
             # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
             # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
             if exit_code != 0:
-                raise RuntimeError(
-                    f'Sub-process {process.name} exited with code {exit_code}') from exception
-
-            if exception:
-                raise exception
+                raise RuntimeError(f'Sub-process {process.name} exited with code {exit_code}')
 
     @staticmethod
     def _deplete_queue(queue: multiprocessing.Queue):
