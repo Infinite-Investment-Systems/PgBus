@@ -15,6 +15,7 @@ Producers send commands, publish events and defer work; hosts consume queues and
 - Sub-process handlers in a recycled process pool, for handlers whose memory must be returned to the operating system.
 - Handlers registered in code; the database holds routing metadata only.
 - Notifications sent after commit, debounced, or not at all (adaptive polling).
+- Metrics hooks with Prometheus and OpenTelemetry adapters, structured log records, and a `pgbus` command for inspection and dead-letter handling.
 
 ## Requirements
 - Python 3.10+
@@ -28,9 +29,9 @@ PgBus is not on PyPI yet. The distribution and the import package are both `pgbu
 
 ## Database setup
 ```bash
-python -m pgbus.schema ensure "$POSTGRES_URL"
+pgbus schema ensure "$POSTGRES_URL"
 ```
-or `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema: `registration`, `message`, `dead_letter`, `message_log` and `schema_version`. A database set up by PgBus 0.x needs `python -m pgbus.schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](docs/MIGRATION.md). Producers and hosts check the schema version and raise `SchemaVersionMismatch` when it is wrong.
+or `python -m pgbus.schema ensure "$POSTGRES_URL"`, or `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema: `registration`, `message`, `dead_letter`, `message_log` and `schema_version`. A database set up by PgBus 0.x needs `pgbus schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](docs/MIGRATION.md). Producers and hosts check the schema version and raise `SchemaVersionMismatch` when it is wrong.
 
 ## Quick start
 
@@ -150,6 +151,7 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 | `max_tasks_per_child`, `subprocess_max_rss_mb` | 100, `None` | Recycle a worker after this many messages, or when its resident memory passes the limit. |
 | `subprocess_start_method` | `"spawn"` | `multiprocessing` start method of the workers. |
 | `pool_acquire_timeout_seconds` | 30 | Wait for a pool connection before raising `PoolAcquireTimeout`. |
+| `metrics_sample_interval_seconds` | `None` | Report queue depth and oldest-message age to the metrics hooks this often; off by default. |
 
 `Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"debounced"`, `"off"`), `notify_debounce_ms`, `registration_ttl_seconds` and (`from_connection_string` only) `watch_registrations`.
 
@@ -160,10 +162,51 @@ Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60)
 - `stop(graceful_timeout=30)` stops pulling, lets running handlers finish for up to `graceful_timeout` seconds, then cancels them; their messages stay queued.
 - `async with Host(...) as host:` stops on exit.
 
+## Metrics
+Pass a `pgbus.metrics.Metrics` implementation to `Bus(metrics=...)` (or `Bus.from_connection_string(..., metrics=...)`); a host uses its bus's unless given `Host(metrics=...)`.
+```python
+from pgbus.metrics import PrometheusMetrics, OpenTelemetryMetrics, InMemoryMetrics
+
+bus = await Bus.from_connection_string(POSTGRES_URL, metrics=PrometheusMetrics())   # pip install pgbus[prometheus]
+# or OpenTelemetryMetrics() (pip install pgbus[opentelemetry]), or InMemoryMetrics() for tests and debugging
+host = Host(bus, POSTGRES_URL, HostSettings(metrics_sample_interval_seconds=15))
+```
+Hooks: `message_pulled`, `handler_started`, `handler_finished` (outcome `ok`, `failed`, `timed_out`, `dead_lettered` or `cancelled`, with duration and attempt), `message_dead_lettered`, `message_sent` (with `deduplicated`), `message_published` (with the fan-out), `notification_sent`, `lease_renewed`, `lease_expired`, `worker_started`, `worker_stopped`, `process_pool_worker_recycled`, and the sampled gauges `queue_depth` and `oldest_message_age`. Every hook does nothing by default, so a subclass overrides only what it needs; an exception in a hook is ignored. `await bus.queue_depth()` and `await bus.dead_letter_count()` query the counts directly. What to alert on: [docs/OPERATIONS.md](docs/OPERATIONS.md#monitoring).
+
+## Logging
+PgBus logs under `pgbus.*` and never configures logging itself. At INFO it logs lifecycle events and one WARNING per dead letter; per-message detail (including retried failures) is DEBUG; payloads are never logged.
+
+While a message is handled, log records carry `message_key`, `queue_name`, `message_type`, `correlation_key` and `attempt` as attributes, so JSON formatters pick them up. Install the context filter on your handler to get them on every record, your handlers' own log lines included (records from sub-process handlers carry them too):
+```python
+import logging
+import pgbus.logging
+
+handler = logging.StreamHandler()
+pgbus.logging.install_context_filter(handler)   # the fields are None outside message handling
+handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s [%(queue_name)s/%(message_type)s %(message_key)s "
+    "corr=%(correlation_key)s try=%(attempt)s] %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[handler])
+```
+The host installs the filter on its own loggers, so records from `pgbus.host`, `pgbus.bus` and `pgbus.process_pool` have the attributes even without this.
+
+## Command line
+The `pgbus` command (also `python -m pgbus`) takes the DSN as its first argument or from `POSTGRES_URL`:
+```bash
+pgbus queues                                   # pending, scheduled, leased, oldest pending age, retrying, dead
+pgbus dead-letters --queue orders --limit 20
+pgbus requeue --queue orders --type place      # or --key K ..., or --all; --limit N
+pgbus registrations
+pgbus pause orders place                       # and: pgbus resume orders place
+pgbus purge-log --older-than 30 --batch 10000  # message_log retention
+pgbus schema version
+```
+
 ## Administration
 - Dead letters keep the message key. `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, `message_type=`, `limit=`, `all=True`) moves them back.
 - `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts hear about changes at once through `pgbus_registration_changed`; producers within `registration_ttl_seconds`, or at once with `watch_registrations=True`.
-- Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring queries): [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- The same from a shell: `pgbus requeue`, `pgbus pause`/`resume` (see [Command line](#command-line)).
+- Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring): [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Errors
 Everything PgBus raises on purpose derives from `PgBusError`: `RegistrationNotFound`, `DuplicateMessage`, `HandlerTimeout`, `PoolAcquireTimeout`, `SchemaVersionMismatch`, `SubProcessHandlerError`, and `NoRetry`. Database and other errors reach you unwrapped.

@@ -222,14 +222,20 @@ Status: done (2026-10-17). Each bullet names the commit that delivered it.
 - Done (`c54c85f`): sub-process handlers in a persistent `ProcessPool` with `max_tasks_per_child`, `isolation` (`inproc`, `pool`, `fresh`), RSS-based recycling measured in the child, kill-and-replace on timeout, exit-code check, structured results, always leased (P1-8, P0-5, section 6).
 - Done: README rewritten for 1.0; `docs/GUARANTEES.md`, `docs/OPERATIONS.md` and `docs/MIGRATION.md` added (P2-8 in part, P2-12).
 - Tests: `tests/test_registry.py`, `test_schema.py` (including the v1-to-v2 migration of a database populated by the old `setup.sql`, and 20 parallel sends of one payload inserting one row), `test_execution.py` (handler writes commit and roll back with the delete, no lock or open transaction during a back-off, lease expiry, renewal and release), `test_polling.py`, `test_notify.py` (after-commit NOTIFY, `notify_mode="off"` delivering within the poll interval, debouncing), `test_registration_cache.py` and `test_process_pool.py` (recycling after `max_tasks_per_child`, RSS recycling, `fresh`, replacement after a timeout).
-- Still open from the review: headers JSONB (deferred to 1.1 by decision), metrics hooks and structured logging (Phase 3), CI, lint and type checking (Phase 4).
+- Still open from the review: headers JSONB (deferred to 1.1 by decision), metrics hooks and structured logging (Phase 3, since done), CI, lint and type checking (Phase 4).
 
 ### Phase 3: operability
 
-- Metrics hooks (processed, failed, dead-lettered, queue depth, handler latency) with an optional Prometheus/OpenTelemetry adapter.
-- Structured logging with correlation key in the log record.
-- `pgbus` CLI: `init-db`, `migrate`, `queue-depth`, `dead-letters`, `requeue`.
-- Documented retention procedure for `message_log` (no retention code in 1.0, section 6).
+Status: done (2026-10-17). Each bullet names the commit that delivered it.
+
+- Done (`a692566`): metrics hooks in `pgbus.metrics` (`Metrics` with no-op hooks for pulls, handler start and finish with outcome `ok`/`failed`/`timed_out`/`dead_lettered`/`cancelled`, duration and attempt, dead letters, sends with deduplication, publish fan-out, notifications, lease renewal and expiry, workers, process-pool recycling, and the gauges queue depth and oldest-message age); `NullMetrics` (default), `InMemoryMetrics`, and lazily imported `PrometheusMetrics` and `OpenTelemetryMetrics` (extras `pgbus[prometheus]`, `pgbus[opentelemetry]`); `Bus(metrics=...)`, `Host(metrics=...)`; `Bus.queue_depth()` and `Bus.dead_letter_count()`; the host's optional gauge sampler (`HostSettings.metrics_sample_interval_seconds`). Addition: a `message_dead_lettered` hook, so dead letters that no handler attempt produced (no handler, expired leases) are counted too.
+- Done (`abe5db5`): structured logging (`pgbus.logging`): `message_key`, `queue_name`, `message_type`, `correlation_key` and `attempt` on every record emitted while a message is handled, also from sub-process workers; `install_context_filter()`; INFO limited to lifecycle events and one WARNING per dead letter (retried failures moved to DEBUG); no payloads in logs (P1-13 completed).
+- Done (`00e2868`): the `pgbus` console script and `python -m pgbus`: `schema ensure|migrate|version`, `queues`, `dead-letters`, `requeue`, `registrations`, `pause`, `resume`, `purge-log` (the documented `message_log` retention job, in batches). Deviation: `dead-letters` shows the exception line of a traceback (its last unindented line) rather than its first line, which is always `Traceback (most recent call last):`.
+- Done (`3b58703`): after an empty pull the host arms its wake timer for the earliest future `scheduled_at` (paused types excluded), and `defer`/`schedule` notify the queue like `send`, so a deferred message is pulled when due instead of at the next adaptive poll.
+- Done (`baa82aa`): the producer's registration watch is opt-in (`watch_registrations=False` by default); the TTL is the default mechanism.
+- Done (`07cd40e`): a transactional attempt that rolls back to its savepoint also forgets the notifications its sends recorded.
+- Done: monitoring section in `docs/OPERATIONS.md` (alerts, CLI, queries), README sections on metrics, logging and the command line; the retention procedure was documented in Phase 2 and now has `pgbus purge-log`.
+- Tests: `tests/test_metrics.py` (counts for processing, failure then dead letter, timeouts, deduplicated sends, publish fan-out, leases, the sampler, the depth helpers, process-pool recycling, a failing hook, both adapters, the missing-library error), `tests/test_logging.py`, `tests/test_cli.py`, and new cases in `test_polling.py`, `test_notify.py` and `test_registration_cache.py`.
 
 ### Phase 4: open-source readiness
 

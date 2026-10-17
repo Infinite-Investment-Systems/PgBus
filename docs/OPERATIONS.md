@@ -41,7 +41,7 @@ If you send with `conn=` inside your own transaction, call `await bus.flush_noti
 
 ## Polling
 
-Each queue is polled adaptively: one second after a poll found work, then 2, 4, 8 ... seconds up to `HostSettings.poll_interval_seconds` (default 60). A poll is a single indexed query. The poll interval is the worst-case latency for deferred and scheduled messages on an idle queue, for requeued dead letters when notifications are off, and for anything whose notification was lost. Rescheduled retries do not wait for a poll: the host that rescheduled them wakes the queue when they are due.
+Each queue is polled adaptively: one second after a poll found work, then 2, 4, 8 ... seconds up to `HostSettings.poll_interval_seconds` (default 60). A poll is a single indexed query. The poll interval is the worst-case latency for requeued dead letters when notifications are off and for anything whose notification was lost. Rescheduled retries and deferred or scheduled messages do not wait for a poll: whenever a pull finds nothing due, the host arms a timer for the earliest message scheduled in the future (`defer` and `schedule` notify the queue, so an idle host does this at once), and the host that rescheduled a retry wakes the queue when it is due.
 
 ## Autovacuum and bloat
 
@@ -74,9 +74,69 @@ WHERE id IN (SELECT id FROM pgbus.message_log
              LIMIT 10000);
 ```
 
-repeated until it deletes nothing (`processed_at` is indexed). For high volumes, partition `message_log` by range of `processed_at` and drop old partitions instead. Review and prune `pgbus.dead_letter` (indexed on `queue_name, captured_at`) on your own schedule; requeue what you want to retry first with `bus.requeue_dead_letters(...)`.
+repeated until it deletes nothing (`processed_at` is indexed). `pgbus purge-log --older-than 30 --batch 10000` does exactly this. For high volumes, partition `message_log` by range of `processed_at` and drop old partitions instead. Review and prune `pgbus.dead_letter` (indexed on `queue_name, captured_at`) on your own schedule; requeue what you want to retry first with `bus.requeue_dead_letters(...)`.
 
-## Monitoring queries
+## Monitoring
+
+### Metrics
+
+Pass a metrics adapter to the bus (hosts built on it use the same one, or take `Host(metrics=...)`):
+
+```python
+from pgbus.metrics import PrometheusMetrics      # pip install pgbus[prometheus]
+bus = await Bus.from_connection_string(dsn, metrics=PrometheusMetrics())
+host = Host(bus, dsn, HostSettings(metrics_sample_interval_seconds=15))
+```
+
+`OpenTelemetryMetrics` (`pip install pgbus[opentelemetry]`) reports the same through the OpenTelemetry metrics API; `InMemoryMetrics` keeps everything in a dict; subclass `pgbus.Metrics` for anything else. `metrics_sample_interval_seconds` (default off) makes each host query the depth and oldest-message age of its queues periodically; one host per queue set is enough.
+
+What to alert on (Prometheus names; OpenTelemetry uses the dotted equivalents):
+
+| Signal | Metric | Alert when |
+|---|---|---|
+| Messages are not being processed | `pgbus_oldest_message_age_seconds` | above what the queue's consumers tolerate (minutes, usually) |
+| Backlog grows | `pgbus_queue_depth` | rising for several samples, or above a fixed ceiling |
+| Messages are failing | `rate(pgbus_dead_letters_total[15m])` | above 0 (or above a baseline) |
+| Handlers keep retrying | `rate(pgbus_handlers_total{outcome=~"failed\|timed_out"}[5m])` | a large share of `rate(pgbus_handlers_total[5m])` |
+| Hosts die mid-message | `rate(pgbus_leases_expired_total[15m])` | above 0 |
+| Handlers slow down | `histogram_quantile(0.99, rate(pgbus_handler_duration_seconds_bucket[5m]))` | approaching `handler_timeout_seconds` or `lease_seconds` |
+| Sub-process workers crash | `rate(pgbus_process_pool_recycled_total{reason=~"crashed\|killed"}[15m])` | above 0 |
+| Consumers are idle while work waits | `pgbus_workers_active == 0` and `pgbus_queue_depth > 0` | for longer than the poll interval |
+
+Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered` and `cancelled` (the host stopped mid-attempt). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how much `notify_mode="debounced"` saves.
+
+### Logs
+
+Records the host emits while handling a message carry `message_key`, `queue_name`, `message_type`, `correlation_key` and `attempt` as attributes (see the README's Logging section). At INFO, PgBus logs only lifecycle events (host start and stop, stop timeouts) and one WARNING line per dead letter; everything per message, including retried failures with their tracebacks, is DEBUG. Payloads are never logged.
+
+### The `pgbus` command
+
+| Command | Shows or does |
+|---|---|
+| `pgbus queues` | Per queue: pending (due, not leased), scheduled in the future, leased, oldest pending age, messages with attempts > 0, dead letters. |
+| `pgbus dead-letters [--queue Q] [--type T] [--limit N]` | Newest dead letters with key, attempts, capture time and the exception line of the last error. |
+| `pgbus requeue --key K ... \| --queue Q [--type T] \| --all [--limit N]` | Moves dead letters back (oldest first) and notifies their queues. |
+| `pgbus registrations` | The routing table, with `is_active`. |
+| `pgbus pause Q T` / `pgbus resume Q T` | Pauses or resumes a registration; hosts react at once. |
+| `pgbus purge-log --older-than DAYS [--batch N]` | The `message_log` retention job above. |
+| `pgbus schema ensure\|migrate\|version` | See [Schema](#schema). |
+
+Every command takes the DSN as its first argument or from `POSTGRES_URL`.
+
+### Queries
+
+From code: `await bus.queue_depth()` (messages due, per queue, including those being handled; deferred messages and retries waiting for their back-off are not counted) and `await bus.dead_letter_count()`; both take `queue_name=` for a single count. The host's sampler runs this query, which is also a good one for a SQL-based monitoring system:
+
+```sql
+SELECT q AS queue_name, count(m.key) AS depth,
+       COALESCE(EXTRACT(EPOCH FROM now() - min(m.scheduled_at)), 0) AS oldest_age_seconds
+FROM unnest(ARRAY['orders', 'emails']) q
+LEFT JOIN pgbus.message m ON m.queue_name = q AND m.scheduled_at <= now()
+GROUP BY q;
+```
+
+The oldest age is measured from when a message became due (`scheduled_at`), so a deferred message does not look old before its time.
+
 
 Queue depth, by state:
 
@@ -124,7 +184,7 @@ Paused registrations: `SELECT queue_name, message_type FROM pgbus.registration W
 
 ## Schema
 
-`python -m pgbus.schema version DSN` prints the schema version, `ensure` creates it on an empty database, `migrate` converts an older one (see [MIGRATION.md](MIGRATION.md)). Producers and hosts refuse to run against a schema version they do not support (`SchemaVersionMismatch`).
+`pgbus schema version DSN` (or `python -m pgbus.schema version DSN`) prints the schema version, `ensure` creates it on an empty database, `migrate` converts an older one (see [MIGRATION.md](MIGRATION.md)). Producers and hosts refuse to run against a schema version they do not support (`SchemaVersionMismatch`).
 
 ## Sub-process handlers
 
