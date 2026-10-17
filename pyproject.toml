@@ -44,6 +44,9 @@ dev = [
     "opentelemetry-sdk>=1.20",
 ]
 
+[project.scripts]
+pgbus = "pgbus.cli:main"
+
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
 
