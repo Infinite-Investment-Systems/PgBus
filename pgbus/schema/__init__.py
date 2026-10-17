@@ -31,7 +31,8 @@ def sql(name: str) -> str:
 async def current_version(conn: asyncpg.Connection) -> int | None:
     """The schema version of the database: None when there is no pgbus schema, 1 for the old setup.sql."""
     if await conn.fetchval("SELECT to_regclass('pgbus.schema_version')") is not None:
-        return await conn.fetchval("SELECT max(version) FROM pgbus.schema_version")
+        version: int | None = await conn.fetchval("SELECT max(version) FROM pgbus.schema_version")
+        return version
     if await conn.fetchval("SELECT to_regclass('pgbus.message')") is not None:
         return 1
     return None

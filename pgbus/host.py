@@ -9,6 +9,8 @@ import signal
 import sys
 import time
 import traceback
+from collections.abc import AsyncIterator
+from types import TracebackType
 from typing import Any
 
 import asyncpg
@@ -23,7 +25,7 @@ from pgbus.models import HostSettings, Message, Registration
 from pgbus.process_pool import ProcessPool
 from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
 
-if sys.version_info < (3, 11, 0):
+if sys.version_info < (3, 11):
     from async_timeout import timeout as _timeout
 else:
     from asyncio import timeout as _timeout
@@ -35,6 +37,18 @@ _RETRY_WAKE_MARGIN_SECONDS = 0.05
 _MIN_POLL_SECONDS = 1.0
 # The listener checks its connection at most this far apart.
 _MAX_KEEPALIVE_SECONDS = 20.0
+
+
+def _route(message: Message) -> tuple[str, str]:
+    """(queue_name, message_type) of a message read from pgbus.message, where both columns are NOT NULL."""
+    assert message.queue_name is not None and message.message_type is not None
+    return message.queue_name, message.message_type
+
+
+def _max_attempts(policy: RetryPolicy) -> int:
+    """max_attempts of a policy resolved against HostSettings, whose max_attempts is always set."""
+    assert policy.max_attempts is not None
+    return policy.max_attempts
 
 
 class Host:
@@ -87,7 +101,7 @@ class Host:
         self._metrics: Metrics = metrics if metrics is not None else bus.metrics
         self._state = state
         self._termination_requested = False
-        self._puller_tasks: list[asyncio.Task] = []
+        self._puller_tasks: list[asyncio.Task[None]] = []
         self._queue_semaphores: dict[str, asyncio.Semaphore] = {}
         # Set by the notification handler, cleared by a worker right before it pulls. A worker that finds the
         # queue empty re-pulls instead of exiting when it is set, so a notification that arrived while every
@@ -98,14 +112,14 @@ class Host:
         # Adaptive polling, per queue: the current delay, and an event that restarts the wait when work is found.
         self._poll_delay: dict[str, float] = {}
         self._poll_reset: dict[str, asyncio.Event] = {}
-        self._poll_tasks: list[asyncio.Task] = []
+        self._poll_tasks: list[asyncio.Task[None]] = []
         # The database's view of this host's registrations (is_active, keep_log, retry columns), reloaded when
         # pgbus_registration_changed is notified and at least every registration_ttl_seconds.
         self._flags: dict[tuple[str, str], Registration] = {}
         self._flags_loaded_at: float | None = None
         self._queues: list[str] = []
         self._process_pool: ProcessPool | None = None  # started on the first sub-process message
-        self._listener_task: asyncio.Task | None = None
+        self._listener_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
 
@@ -113,7 +127,7 @@ class Host:
     def settings(self) -> HostSettings:
         return self._setting
 
-    def register(self, queue_name: str, message_type: str, handler: Handler, **options) -> HandlerRegistration:
+    def register(self, queue_name: str, message_type: str, handler: Handler, **options: Any) -> HandlerRegistration:
         """Register a handler in this host's registry; see Registry.register for the options.
 
         The routing metadata reaches pgbus.registration when the host starts, or earlier with
@@ -124,7 +138,7 @@ class Host:
     def _m(self, hook: str, *args: Any) -> None:
         emit(self._metrics, hook, *args)
 
-    def _pool_connection(self):
+    def _pool_connection(self) -> contextlib.AbstractAsyncContextManager[asyncpg.connection.Connection]:
         return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
 
     # ----------------------------------------------------------------------------------------------------------
@@ -176,7 +190,9 @@ class Host:
     async def __aenter__(self) -> Host:
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
         await self.stop()
 
     async def run_until_signal(self, queue_list: list[str] | None = None, graceful_timeout: float = 30) -> None:
@@ -188,7 +204,7 @@ class Host:
         """
         loop = asyncio.get_running_loop()
         start_task = asyncio.create_task(self.start(queue_list), name="pgbus.host.start")
-        stop_task: asyncio.Task | None = None
+        stop_task: asyncio.Task[None] | None = None
 
         def _request_stop() -> None:
             nonlocal stop_task
@@ -294,7 +310,7 @@ class Host:
 
         return _connect
 
-    async def start(self, queue_list: list[str] | None = None):
+    async def start(self, queue_list: list[str] | None = None) -> None:
         """Process queues until stop() is called (or the task running start() is cancelled).
 
         `queue_list` defaults to every queue in the registry. The routing metadata of every registered handler
@@ -414,7 +430,7 @@ class Host:
             await asyncio.wait(tasks)
 
     @staticmethod
-    async def _wait_until_listening(listener_task: asyncio.Task, listening: asyncio.Event) -> None:
+    async def _wait_until_listening(listener_task: asyncio.Task[None], listening: asyncio.Event) -> None:
         ready = asyncio.create_task(listening.wait())
         try:
             await asyncio.wait({ready, listener_task}, return_when=asyncio.FIRST_COMPLETED)
@@ -452,6 +468,7 @@ class Host:
     async def _sample_loop(self) -> None:
         """Report the depth and oldest-message age of every consumed queue every metrics_sample_interval_seconds."""
         interval = self._setting.metrics_sample_interval_seconds
+        assert interval is not None  # start() runs this loop only when the interval is set
         while not self._termination_requested:
             try:
                 async with self._pool_connection() as conn:
@@ -547,7 +564,7 @@ class Host:
         self._puller_tasks.append(task)
         task.add_done_callback(lambda t: self._on_worker_done(t, queue_name))
 
-    def _on_worker_done(self, task: asyncio.Task, queue_name: str) -> None:
+    def _on_worker_done(self, task: asyncio.Task[None], queue_name: str) -> None:
         if task in self._puller_tasks:
             self._puller_tasks.remove(task)
         if task.cancelled():
@@ -556,7 +573,7 @@ class Host:
         if exception is not None:
             self._logger.error("Worker for queue %s failed", queue_name, exc_info=exception)
 
-    async def _process_messages(self, queue_name: str, semaphore: asyncio.Semaphore | None = None):
+    async def _process_messages(self, queue_name: str, semaphore: asyncio.Semaphore | None = None) -> None:
         exited_normally = False
         log_context.clear()  # a worker task inherits a copy of the context of whatever launched it
         self._m("worker_started", queue_name)
@@ -600,7 +617,7 @@ class Host:
             await self._bus.flush_notifications(
                 conn, mode=self._setting.notify_mode, debounce_ms=self._setting.notify_debounce_ms
             )
-            if outcome is not True:
+            if isinstance(outcome, tuple):
                 await self._run_leased(*outcome, conn)
             return True
         finally:
@@ -619,7 +636,7 @@ class Host:
         self._found_work(queue_name)
         await self._start_worker_if_available(queue_name)  # before binding: the sibling copies our context
         log_context.bind_message(message)
-        entry = self.registry.get(message.queue_name, message.message_type)
+        entry = self.registry.get(*_route(message))
         if entry is None:
             message.attempts += 1
             log_context.bind_message(message)
@@ -630,7 +647,7 @@ class Host:
             return True
         policy = self._policy_for(entry)
         if entry.execution_mode == "leased":
-            if message.attempts >= policy.max_attempts:
+            if message.attempts >= _max_attempts(policy):
                 # Every attempt so far ended with an expired lease: the handler (or its host) never
                 # reported back, most likely because it crashed the process.
                 await self._move_to_dead_letter(
@@ -793,7 +810,7 @@ class Host:
         self, message: Message, policy: RetryPolicy, ex: Exception, error: str, conn: asyncpg.connection.Connection
     ) -> bool:
         """Dead-letter the message (True), or reschedule it after its back-off; inside the caller's transaction."""
-        if isinstance(ex, NoRetry) or message.attempts >= policy.max_attempts:
+        if isinstance(ex, NoRetry) or message.attempts >= _max_attempts(policy):
             await self._move_to_dead_letter(message, error, conn)
             return True
         delay = policy.backoff_seconds(message.attempts)
@@ -818,11 +835,11 @@ class Host:
             ex,
             exc_info=ex,
         )
-        self._wake_later(message.queue_name, delay)
+        self._wake_later(_route(message)[0], delay)
         return False
 
     @contextlib.asynccontextmanager
-    async def _attempt_savepoint(self, conn: asyncpg.connection.Connection):
+    async def _attempt_savepoint(self, conn: asyncpg.connection.Connection) -> AsyncIterator[None]:
         """Run one handler attempt inside a savepoint of the worker's transaction.
 
         A failed attempt rolls back only its own writes, so the outer transaction stays usable for the
@@ -933,8 +950,8 @@ class Host:
 
     async def _add_to_message_log(
         self, message: Message, conn: asyncpg.connection.Connection, error_message: str | None = None
-    ):
-        entry = self.registry.get(message.queue_name, message.message_type)
+    ) -> None:
+        entry = self.registry.get(*_route(message))
         if entry is None or not self._registration_for(entry).keep_log:
             return
         await conn.execute(
@@ -954,11 +971,13 @@ class Host:
             message.dequeued_at,
         )
 
-    async def _delete_message(self, message: Message, conn: asyncpg.connection.Connection):
+    async def _delete_message(self, message: Message, conn: asyncpg.connection.Connection) -> None:
         await conn.execute("DELETE FROM pgbus.message WHERE key=$1", message.key)
         self._logger.debug("Message %s has been deleted", message.key)
 
-    async def _move_to_dead_letter(self, message: Message, error_message: str, conn: asyncpg.connection.Connection):
+    async def _move_to_dead_letter(
+        self, message: Message, error_message: str, conn: asyncpg.connection.Connection
+    ) -> None:
         """Copy the message, with its own key, to pgbus.dead_letter, log it and delete it from the queue."""
         await conn.execute(
             """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, priority, correlation_key,

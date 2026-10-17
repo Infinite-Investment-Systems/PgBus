@@ -36,10 +36,10 @@ from typing import Any
 
 import asyncpg
 
-if sys.version_info < (3, 11, 0):
+if sys.version_info < (3, 11):
     from async_timeout import timeout
 else:
-    from asyncio import timeout  # type: ignore
+    from asyncio import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +69,7 @@ class Notification:
 
 ConnectFunc = Callable[[], Coroutine[Any, Any, asyncpg.Connection]]
 NotificationOrTimeout = Notification | Timeout
-NotificationHandler = Callable[[NotificationOrTimeout], Coroutine]
+NotificationHandler = Callable[[NotificationOrTimeout], Coroutine[Any, Any, Any]]
 
 NO_TIMEOUT: float = -1
 

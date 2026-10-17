@@ -16,6 +16,7 @@ import collections
 import importlib
 import logging
 import threading
+from collections.abc import Callable
 from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
@@ -160,48 +161,50 @@ class InMemoryMetrics(Metrics):
             self.histograms.clear()
             self.gauges.clear()
 
-    def message_pulled(self, queue, message_type):
+    def message_pulled(self, queue: str, message_type: str) -> None:
         self._inc("message_pulled", queue=queue, type=message_type)
 
-    def handler_started(self, queue, message_type, attempt):
+    def handler_started(self, queue: str, message_type: str, attempt: int) -> None:
         self._inc("handler_started", queue=queue, type=message_type)
 
-    def handler_finished(self, queue, message_type, outcome, duration_seconds, attempt):
+    def handler_finished(
+        self, queue: str, message_type: str, outcome: Outcome, duration_seconds: float, attempt: int
+    ) -> None:
         self._inc("handler_finished", queue=queue, type=message_type, outcome=outcome)
         self._observe("handler_finished", duration_seconds, queue=queue, type=message_type, outcome=outcome)
 
-    def message_dead_lettered(self, queue, message_type):
+    def message_dead_lettered(self, queue: str, message_type: str) -> None:
         self._inc("message_dead_lettered", queue=queue, type=message_type)
 
-    def message_sent(self, queue, message_type, deduplicated):
+    def message_sent(self, queue: str, message_type: str, deduplicated: bool) -> None:
         self._inc("message_sent", queue=queue, type=message_type, deduplicated=deduplicated)
 
-    def message_published(self, topic, fan_out):
+    def message_published(self, topic: str, fan_out: int) -> None:
         self._inc("message_published", topic=topic)
         self._observe("message_published", fan_out, topic=topic)
 
-    def notification_sent(self, queue):
+    def notification_sent(self, queue: str) -> None:
         self._inc("notification_sent", queue=queue)
 
-    def lease_renewed(self, queue):
+    def lease_renewed(self, queue: str) -> None:
         self._inc("lease_renewed", queue=queue)
 
-    def lease_expired(self, queue):
+    def lease_expired(self, queue: str) -> None:
         self._inc("lease_expired", queue=queue)
 
-    def worker_started(self, queue):
+    def worker_started(self, queue: str) -> None:
         self._inc("worker_started", queue=queue)
 
-    def worker_stopped(self, queue):
+    def worker_stopped(self, queue: str) -> None:
         self._inc("worker_stopped", queue=queue)
 
-    def process_pool_worker_recycled(self, reason):
+    def process_pool_worker_recycled(self, reason: str) -> None:
         self._inc("process_pool_worker_recycled", reason=reason)
 
-    def queue_depth(self, queue, depth):
+    def queue_depth(self, queue: str, depth: int) -> None:
         self._set("queue_depth", depth, queue=queue)
 
-    def oldest_message_age(self, queue, age_seconds):
+    def oldest_message_age(self, queue: str, age_seconds: float) -> None:
         self._set("oldest_message_age", age_seconds, queue=queue)
 
 
@@ -263,49 +266,51 @@ class PrometheusMetrics(Metrics):
             "oldest_message_age_seconds", "Seconds the oldest due message has waited", ("queue",), **kw
         )
 
-    def message_pulled(self, queue, message_type):
+    def message_pulled(self, queue: str, message_type: str) -> None:
         self._pulled.labels(queue, message_type).inc()
 
-    def handler_started(self, queue, message_type, attempt):
+    def handler_started(self, queue: str, message_type: str, attempt: int) -> None:
         self._in_progress.labels(queue, message_type).inc()
 
-    def handler_finished(self, queue, message_type, outcome, duration_seconds, attempt):
+    def handler_finished(
+        self, queue: str, message_type: str, outcome: Outcome, duration_seconds: float, attempt: int
+    ) -> None:
         self._in_progress.labels(queue, message_type).dec()
         self._handled.labels(queue, message_type, outcome).inc()
         self._duration.labels(queue, message_type).observe(duration_seconds)
 
-    def message_dead_lettered(self, queue, message_type):
+    def message_dead_lettered(self, queue: str, message_type: str) -> None:
         self._dead.labels(queue, message_type).inc()
 
-    def message_sent(self, queue, message_type, deduplicated):
+    def message_sent(self, queue: str, message_type: str, deduplicated: bool) -> None:
         self._sent.labels(queue, message_type, "true" if deduplicated else "false").inc()
 
-    def message_published(self, topic, fan_out):
+    def message_published(self, topic: str, fan_out: int) -> None:
         self._published.labels(topic).inc()
         self._copies.labels(topic).inc(fan_out)
 
-    def notification_sent(self, queue):
+    def notification_sent(self, queue: str) -> None:
         self._notified.labels(queue).inc()
 
-    def lease_renewed(self, queue):
+    def lease_renewed(self, queue: str) -> None:
         self._renewed.labels(queue).inc()
 
-    def lease_expired(self, queue):
+    def lease_expired(self, queue: str) -> None:
         self._expired.labels(queue).inc()
 
-    def worker_started(self, queue):
+    def worker_started(self, queue: str) -> None:
         self._workers.labels(queue).inc()
 
-    def worker_stopped(self, queue):
+    def worker_stopped(self, queue: str) -> None:
         self._workers.labels(queue).dec()
 
-    def process_pool_worker_recycled(self, reason):
+    def process_pool_worker_recycled(self, reason: str) -> None:
         self._recycled.labels(reason).inc()
 
-    def queue_depth(self, queue, depth):
+    def queue_depth(self, queue: str, depth: int) -> None:
         self._depth.labels(queue).set(depth)
 
-    def oldest_message_age(self, queue, age_seconds):
+    def oldest_message_age(self, queue: str, age_seconds: float) -> None:
         self._age.labels(queue).set(age_seconds)
 
 
@@ -349,54 +354,56 @@ class OpenTelemetryMetrics(Metrics):
         meter.create_observable_gauge("pgbus.queue.oldest_age", callbacks=[self._observer(otel, self._ages)], unit="s")
 
     @staticmethod
-    def _observer(otel: Any, values: dict[str, float]):
-        def observe(_options: Any):
+    def _observer(otel: Any, values: dict[str, float]) -> Callable[[Any], list[Any]]:
+        def observe(_options: Any) -> list[Any]:
             return [otel.Observation(v, {"queue": q}) for q, v in list(values.items())]
 
         return observe
 
-    def message_pulled(self, queue, message_type):
+    def message_pulled(self, queue: str, message_type: str) -> None:
         self._pulled.add(1, {"queue": queue, "type": message_type})
 
-    def handler_started(self, queue, message_type, attempt):
+    def handler_started(self, queue: str, message_type: str, attempt: int) -> None:
         self._in_progress.add(1, {"queue": queue, "type": message_type})
 
-    def handler_finished(self, queue, message_type, outcome, duration_seconds, attempt):
+    def handler_finished(
+        self, queue: str, message_type: str, outcome: Outcome, duration_seconds: float, attempt: int
+    ) -> None:
         attributes = {"queue": queue, "type": message_type}
         self._in_progress.add(-1, attributes)
         self._handled.add(1, {**attributes, "outcome": outcome})
         self._duration.record(duration_seconds, attributes)
 
-    def message_dead_lettered(self, queue, message_type):
+    def message_dead_lettered(self, queue: str, message_type: str) -> None:
         self._dead.add(1, {"queue": queue, "type": message_type})
 
-    def message_sent(self, queue, message_type, deduplicated):
+    def message_sent(self, queue: str, message_type: str, deduplicated: bool) -> None:
         self._sent.add(1, {"queue": queue, "type": message_type, "deduplicated": deduplicated})
 
-    def message_published(self, topic, fan_out):
+    def message_published(self, topic: str, fan_out: int) -> None:
         self._published.add(1, {"topic": topic})
         self._copies.add(fan_out, {"topic": topic})
 
-    def notification_sent(self, queue):
+    def notification_sent(self, queue: str) -> None:
         self._notified.add(1, {"queue": queue})
 
-    def lease_renewed(self, queue):
+    def lease_renewed(self, queue: str) -> None:
         self._renewed.add(1, {"queue": queue})
 
-    def lease_expired(self, queue):
+    def lease_expired(self, queue: str) -> None:
         self._expired.add(1, {"queue": queue})
 
-    def worker_started(self, queue):
+    def worker_started(self, queue: str) -> None:
         self._workers.add(1, {"queue": queue})
 
-    def worker_stopped(self, queue):
+    def worker_stopped(self, queue: str) -> None:
         self._workers.add(-1, {"queue": queue})
 
-    def process_pool_worker_recycled(self, reason):
+    def process_pool_worker_recycled(self, reason: str) -> None:
         self._recycled.add(1, {"reason": reason})
 
-    def queue_depth(self, queue, depth):
+    def queue_depth(self, queue: str, depth: int) -> None:
         self._depths[queue] = depth
 
-    def oldest_message_age(self, queue, age_seconds):
+    def oldest_message_age(self, queue: str, age_seconds: float) -> None:
         self._ages[queue] = age_seconds

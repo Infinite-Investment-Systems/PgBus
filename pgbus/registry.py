@@ -11,7 +11,7 @@ import dataclasses
 import inspect
 import sys
 from collections.abc import Awaitable, Callable, Iterator
-from typing import Literal
+from typing import Any, Literal
 
 from pgbus.bus import REGISTRATION_CHANNEL
 from pgbus.context import HandlerContext
@@ -38,7 +38,7 @@ class RetryPolicy:
     backoff_factor: float | None = None
     max_backoff_seconds: float | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if self.max_attempts is not None and self.max_attempts < 1:
             raise ValueError("max_attempts must be at least 1")
         for name in ("backoff_base_seconds", "max_backoff_seconds"):
@@ -63,6 +63,8 @@ class RetryPolicy:
 
     def backoff_seconds(self, failed_attempt: int) -> float:
         """The wait after failed attempt number `failed_attempt` (1-based) of a resolved policy."""
+        if self.backoff_base_seconds is None or self.backoff_factor is None or self.max_backoff_seconds is None:
+            raise ValueError("backoff_seconds() needs a resolved policy; call resolve() first")
         delay = self.backoff_base_seconds * self.backoff_factor ** (failed_attempt - 1)
         return min(delay, self.max_backoff_seconds)
 
@@ -188,7 +190,7 @@ class Registry:
         self._entries[key] = entry
         return entry
 
-    def handler(self, queue_name: str, message_type: str, **options) -> Callable[[Handler], Handler]:
+    def handler(self, queue_name: str, message_type: str, **options: Any) -> Callable[[Handler], Handler]:
         """Decorator form of register(): `@registry.handler("queue", "type", keep_log=True)`."""
 
         def decorate(fn: Handler) -> Handler:
@@ -222,7 +224,7 @@ class Registry:
 
 def _check_importable(handler: Handler) -> None:
     # The child process finds the handler by module and qualified name (pickle), so it must be reachable there.
-    target = sys.modules.get(handler.__module__)
+    target: object = sys.modules.get(handler.__module__)
     for part in handler.__qualname__.split("."):
         target = getattr(target, part, None)
     if target is not handler:

@@ -51,12 +51,12 @@ class HandlerContext:
         self._idle_connection = idle_connection
         self._idle_connection_lock = idle_connection_lock
 
-    def __getstate__(self) -> dict:
+    def __getstate__(self) -> dict[str, Any]:
         # A sub-process gets the settings only: connections, the bus and the state cannot cross the boundary.
         return {"settings": self.settings}
 
-    def __setstate__(self, state: dict) -> None:
-        self.__init__(settings=state["settings"])
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        HandlerContext.__init__(self, settings=state["settings"])
 
     def _require_bus(self) -> Bus:
         if self.bus is None:
@@ -74,6 +74,7 @@ class HandlerContext:
         elif self.connection is not None:
             yield self.connection
         elif self._idle_connection is not None:
+            assert self._idle_connection_lock is not None  # the host passes both or neither
             async with self._idle_connection_lock:
                 yield self._idle_connection
         else:

@@ -17,7 +17,7 @@ class NoRetry(PgBusError):
 class RegistrationNotFound(PgBusError, LookupError):
     """No row in pgbus.registration matches the (queue_name, message_type) pair."""
 
-    def __init__(self, queue_name: str, message_type: str):
+    def __init__(self, queue_name: str | None, message_type: str | None):
         self.queue_name = queue_name
         self.message_type = message_type
         super().__init__(f"{message_type}@{queue_name} is not registered in pgbus.registration")

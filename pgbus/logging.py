@@ -57,7 +57,7 @@ def install_context_filter(target: logging.Logger | logging.Handler | str | None
     return context_filter
 
 
-def bind_message(message: Any) -> contextvars.Token:
+def bind_message(message: Any) -> contextvars.Token[dict[str, Any] | None]:
     """Make `message` (a pgbus.Message) the current context; undo with unbind(token)."""
     return _context.set(
         {
@@ -70,7 +70,7 @@ def bind_message(message: Any) -> contextvars.Token:
     )
 
 
-def unbind(token: contextvars.Token) -> None:
+def unbind(token: contextvars.Token[dict[str, Any] | None]) -> None:
     _context.reset(token)
 
 

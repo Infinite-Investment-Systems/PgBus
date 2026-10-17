@@ -5,11 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import datetime
+import enum
 import hashlib
 import logging
 import uuid
 import weakref
 from collections.abc import AsyncIterator, Iterable
+from types import TracebackType
 from typing import Literal, overload
 
 import asyncpg
@@ -21,7 +23,14 @@ from pgbus.listener import ListenPolicy, NotificationListener, NotificationOrTim
 from pgbus.metrics import Metrics, NullMetrics, emit
 from pgbus.models import Message, Registration
 
-_DEFAULT = object()
+
+class _Default(enum.Enum):
+    """Sentinel for "use the bus's acquire_timeout" (None already means no timeout)."""
+
+    TOKEN = 0
+
+
+_DEFAULT = _Default.TOKEN
 
 NotifyMode = Literal["after_commit", "debounced", "off"]
 NOTIFY_MODES = ("after_commit", "debounced", "off")
@@ -102,14 +111,14 @@ class Bus:
         self._dsn = dsn
         self._registrations: dict[tuple[str, str], Registration] = {}
         self._registrations_loaded_at: float | None = None
-        self._watch_task: asyncio.Task | None = None
+        self._watch_task: asyncio.Task[None] | None = None
         self._schema_checked = False
         # Queues touched by sends inside a transaction PgBus does not own, per connection.
         self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = weakref.WeakKeyDictionary()
         # Debounced mode: when each queue was last notified, and the trailing notifications still to send.
         self._last_notified: dict[str, float] = {}
         self._trailing: dict[str, float] = {}
-        self._trailing_task: asyncio.Task | None = None
+        self._trailing_task: asyncio.Task[None] | None = None
 
     @classmethod
     async def from_connection_string(
@@ -187,7 +196,9 @@ class Bus:
     async def __aenter__(self) -> Bus:
         return self
 
-    async def __aexit__(self, exc_type, exc, tb) -> None:
+    async def __aexit__(
+        self, exc_type: type[BaseException] | None, exc: BaseException | None, tb: TracebackType | None
+    ) -> None:
         await self.close()
 
     async def check_schema(self, conn: asyncpg.connection.Connection | None = None) -> None:
@@ -196,7 +207,7 @@ class Bus:
             await schema.check(conn)
         self._schema_checked = True
 
-    async def acquire(self, timeout: float | None = _DEFAULT) -> asyncpg.connection.Connection:
+    async def acquire(self, timeout: float | None | _Default = _DEFAULT) -> asyncpg.connection.Connection:
         """Acquire a pool connection, raising PoolAcquireTimeout instead of waiting forever."""
         if timeout is _DEFAULT:
             timeout = self.acquire_timeout
@@ -211,7 +222,9 @@ class Bus:
             ) from ex
 
     @contextlib.asynccontextmanager
-    async def connection(self, timeout: float | None = _DEFAULT) -> AsyncIterator[asyncpg.connection.Connection]:
+    async def connection(
+        self, timeout: float | None | _Default = _DEFAULT
+    ) -> AsyncIterator[asyncpg.connection.Connection]:
         """`async with bus.connection() as conn:` acquires with the acquire timeout and releases afterwards."""
         conn = await self.acquire(timeout)
         try:
@@ -290,12 +303,13 @@ class Bus:
         if not queues or mode == "off":
             return
         if mode == "debounced":
-            queues = self._debounce(queues, self.notify_debounce_ms if debounce_ms is None else debounce_ms)
-            if not queues:
-                return
+            due = self._debounce(queues, self.notify_debounce_ms if debounce_ms is None else debounce_ms)
+            if due:
+                await self._notify_now(conn, due)
+            return
         await self._notify_now(conn, queues)
 
-    async def _notify_now(self, conn: asyncpg.connection.Connection, queues) -> None:
+    async def _notify_now(self, conn: asyncpg.connection.Connection, queues: Iterable[str]) -> None:
         # One statement, so one implicit transaction that only notifies: it has no data to flush, and with
         # synchronous_commit off it does not even wait for its commit record, so the NOTIFY lock is held
         # for microseconds. The payload is empty: hosts never read it.
@@ -412,7 +426,7 @@ class Bus:
             logger.debug("An identical message is already queued for %s@%s", message.message_type, message.queue_name)
             return False
         # Wake the hosts once this commits; for a message due later, they arm a timer for when it is due.
-        self._touch(conn, message.queue_name)
+        self._touch(conn, registration.queue_name)
         logger.debug("Message %s has been pushed to %s@%s", message.key, message.message_type, message.queue_name)
         return True
 
@@ -601,6 +615,8 @@ class Bus:
         delay_seconds: float = 0,
         at: datetime.datetime | None = None,
     ) -> bool:
+        if message.queue_name is None or message.message_type is None:
+            raise RegistrationNotFound(message.queue_name, message.message_type)
         async with self._use(conn) as conn:
             reg = await self._get_registration(message.queue_name, message.message_type, conn)
             message_copy = message.model_copy(update={"key": uuid6.uuid7()})
@@ -687,7 +703,9 @@ class Bus:
     @overload
     async def queue_depth(self, conn: asyncpg.connection.Connection | None = None, *, queue_name: str) -> int: ...
 
-    async def queue_depth(self, conn=None, queue_name=None):
+    async def queue_depth(
+        self, conn: asyncpg.connection.Connection | None = None, queue_name: str | None = None
+    ) -> dict[str, int] | int:
         """Messages due for processing (scheduled_at reached), including those a worker is handling now.
 
         Deferred messages and retries waiting for their back-off are not counted. With `queue_name`, the count
@@ -711,7 +729,9 @@ class Bus:
     @overload
     async def dead_letter_count(self, conn: asyncpg.connection.Connection | None = None, *, queue_name: str) -> int: ...
 
-    async def dead_letter_count(self, conn=None, queue_name=None):
+    async def dead_letter_count(
+        self, conn: asyncpg.connection.Connection | None = None, queue_name: str | None = None
+    ) -> dict[str, int] | int:
         """Dead letters, for `queue_name` or (as a dict) for every queue that has any."""
         async with self._use(conn) as conn:
             rows = await conn.fetch(

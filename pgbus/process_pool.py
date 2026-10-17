@@ -22,9 +22,10 @@ import multiprocessing
 import multiprocessing.connection
 import os
 import platform
+import sys
 import traceback
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Protocol
 
 import pgbus.logging as log_context
 from pgbus.exceptions import NoRetry, SubProcessHandlerError
@@ -49,8 +50,18 @@ class SubProcessResult:
     recycle_reason: str | None = None  # "max_tasks" or "rss" when recycle is set
 
 
+class _PipeEnd(Protocol):
+    """One end of a multiprocessing Pipe: a Connection, or a PipeConnection on Windows."""
+
+    def send(self, obj: Any) -> None: ...
+
+    def recv(self) -> Any: ...
+
+    def close(self) -> None: ...
+
+
 class _Worker:
-    def __init__(self, process: multiprocessing.process.BaseProcess, conn: multiprocessing.connection.Connection):
+    def __init__(self, process: multiprocessing.process.BaseProcess, conn: _PipeEnd):
         self.process = process
         self.conn = conn
 
@@ -94,7 +105,7 @@ class ProcessPool:
         self._closed = False
         self._spawned = 0
 
-    async def run(self, handler: Callable, context: Any, message: Any, *, fresh: bool = False) -> None:
+    async def run(self, handler: Callable[..., Any], context: Any, message: Any, *, fresh: bool = False) -> None:
         """Run `handler(context, message)` in a worker; raise NoRetry or SubProcessHandlerError on failure.
 
         Cancelling the call (handler timeout, host stop) kills the worker.
@@ -132,7 +143,9 @@ class ProcessPool:
                     await self._retire(worker)
         _raise_for(result)
 
-    async def _exchange(self, worker: _Worker, handler: Callable, context: Any, message: Any) -> SubProcessResult:
+    async def _exchange(
+        self, worker: _Worker, handler: Callable[..., Any], context: Any, message: Any
+    ) -> SubProcessResult:
         loop = asyncio.get_running_loop()
         try:
             await loop.run_in_executor(self._threads, worker.conn.send, (handler, context, message))
@@ -155,7 +168,8 @@ class ProcessPool:
     async def _spawn(self, max_tasks: int) -> _Worker:
         parent_end, child_end = self._mp.Pipe()
         self._spawned += 1
-        process = self._mp.Process(
+        # BaseContext, what get_context() is typed to return, declares no Process; every concrete context has one.
+        process = self._mp.Process(  # type: ignore[attr-defined]
             target=_worker_main,
             args=(child_end, self._log_queue, logging.getLogger().getEffectiveLevel(), max_tasks, self.max_rss_mb),
             name=f"pgbus-worker-{self._spawned}",
@@ -210,9 +224,10 @@ def _raise_for(result: SubProcessResult) -> None:
     )
 
 
-def _receive(conn: multiprocessing.connection.Connection) -> SubProcessResult | None:
+def _receive(conn: _PipeEnd) -> SubProcessResult | None:
     try:
-        return conn.recv()
+        result: SubProcessResult = conn.recv()
+        return result
     except (EOFError, OSError):
         return None
 
@@ -229,7 +244,11 @@ class _ToParentLoggers(logging.Handler):
 
 
 def _worker_main(
-    conn: multiprocessing.connection.Connection, log_queue, log_level: int, max_tasks: int, max_rss_mb: float | None
+    conn: _PipeEnd,
+    log_queue: multiprocessing.Queue[logging.LogRecord],
+    log_level: int,
+    max_tasks: int,
+    max_rss_mb: float | None,
 ) -> None:
     root = logging.getLogger()
     to_parent = logging.handlers.QueueHandler(log_queue)
@@ -237,7 +256,7 @@ def _worker_main(
     log_context.install_context_filter(to_parent)
     root.handlers[:] = [to_parent]
     root.setLevel(log_level)
-    if platform.system() == "Windows":
+    if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     tasks = 0
     while True:
@@ -287,10 +306,10 @@ def _rss_exceeded(max_rss_mb: float | None) -> bool:
 
         rss = psutil.Process().memory_info().rss
     except ImportError:
-        try:
-            import resource
-        except ImportError:
+        if sys.platform == "win32":
             return False  # neither psutil nor resource (Windows without psutil): not measured
+        import resource
+
         # Peak, not current, resident size: kilobytes on Linux, bytes on macOS.
         peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
         rss = peak if platform.system() == "Darwin" else peak * 1024

@@ -43,6 +43,10 @@ dev = [
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
     "ruff>=0.15",
+    "mypy>=1.15",
+    "types-psutil",
+    # mypy checks the Python 3.10 branch, which imports async_timeout, whatever Python it runs on.
+    "async-timeout>=4.0",
 ]
 
 [project.scripts]
@@ -59,6 +63,7 @@ where = ["."]
 include = ["pgbus", "pgbus.*"]
 
 [tool.setuptools.package-data]
+"pgbus" = ["py.typed"]
 "pgbus.schema" = ["*.sql"]
 
 [tool.pytest.ini_options]
@@ -80,3 +85,14 @@ known-first-party = ["pgbus", "tests", "examples"]
 
 [tool.ruff.format]
 exclude = ["*.md"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["pgbus"]
+strict = true
+
+[[tool.mypy.overrides]]
+# asyncpg ships neither inline types nor a py.typed marker, and the third-party asyncpg-stubs pin asyncpg
+# versions tightly; its objects are typed as Any at the boundary instead.
+module = ["asyncpg", "asyncpg.*"]
+ignore_missing_imports = true
