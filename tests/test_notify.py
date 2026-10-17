@@ -116,3 +116,39 @@ async def test_debounced_mode_coalesces_a_burst_and_announces_its_end(bus, db, p
     assert 2 <= len(received) <= 4, received  # one at the start, trailing ones at the end of each window
     assert received[-1][0] >= last_send - 0.05  # the end of the burst was announced
     assert all(p == "" for _, _, p in received)
+
+
+async def test_a_failed_attempt_sends_no_notification_for_its_rolled_back_sends(bus, db, prefix):
+    """The handler's send rolls back with the attempt's savepoint, and so does its pending NOTIFY."""
+    forwarder, sink = prefix + "fwdfail", prefix + "fwdsink"
+    await register(bus, registration(forwarder, "forward_then_fail_handler"), registration(sink, "ok_handler"))
+    settings = HostSettings(max_attempts=2, backoff_base_seconds=0.01)
+
+    async with listening(sink, forwarder) as received:
+        async with running_host(bus, db, [forwarder], settings):
+            await bus.send(forwarder, "msg", payload=sink)
+            assert await wait_until(lambda: count(db, "dead_letter", forwarder), timeout=10)
+            await asyncio.sleep(0.5)
+
+    assert handlers.CALLS[forwarder] == [sink, sink]
+    assert await count(db, "message", sink) == 0
+    assert [c for _, c, _ in received] == [forwarder]  # the producer's own send only
+
+
+async def test_restore_keeps_what_was_pending_before_the_savepoint(bus, db, prefix):
+    q1, q2 = prefix + "keep1", prefix + "keep2"
+    await register(bus, registration(q1, "ok_handler"), registration(q2, "ok_handler"))
+
+    async with listening(q1, q2) as received:
+        async with bus.connection() as conn:
+            async with conn.transaction():
+                await bus.send(q1, "msg", payload="kept", conn=conn)
+                before = bus.pending_notifications(conn)
+                await bus.send(q2, "msg", payload="rolled back", conn=conn)
+                assert bus.pending_notifications(conn) == {q1, q2}
+                bus.restore_notifications(conn, before)
+            await bus.flush_notifications(conn)
+        assert await wait_until(lambda: _received(received, 1), timeout=5, interval=0.05)
+        await asyncio.sleep(0.3)
+
+    assert [c for _, c, _ in received] == [q1]

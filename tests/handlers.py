@@ -158,3 +158,9 @@ async def logging_handler(context: HandlerContext, message: Message) -> None:
 async def sub_logging_handler(context: HandlerContext, message: Message) -> None:
     handler_logger.warning("handling in a sub-process")
 
+
+async def forward_then_fail_handler(context: HandlerContext, message: Message) -> None:
+    """Sends a message to the queue named by the payload, then fails: the send rolls back with the attempt."""
+    CALLS[message.queue_name].append(message.payload)
+    await context.send(queue_name=message.payload, message_type="msg", payload="0.1")
+    raise ValueError("forward_then_fail_handler fails after sending")

@@ -228,6 +228,18 @@ class Bus:
         """Remember that a message for `queue_name` was inserted in the transaction open on `conn`."""
         self._pending.setdefault(_raw_connection(conn), set()).add(queue_name)
 
+    def pending_notifications(self, conn: asyncpg.connection.Connection) -> frozenset[str]:
+        """The queues remembered on `conn` for notification after its transaction commits."""
+        return frozenset(self._pending.get(_raw_connection(conn), ()))
+
+    def restore_notifications(self, conn: asyncpg.connection.Connection, queues: frozenset[str]) -> None:
+        """Remember exactly `queues` on `conn` again, e.g. after rolling back to a savepoint taken when
+        pending_notifications() returned them, so the rolled-back sends cause no notification."""
+        if queues:
+            self._pending[_raw_connection(conn)] = set(queues)
+        else:
+            self._pending.pop(_raw_connection(conn), None)
+
     def discard_notifications(self, conn: asyncpg.connection.Connection) -> None:
         """Forget the notifications remembered on `conn`, after its transaction rolled back."""
         self._pending.pop(_raw_connection(conn), None)

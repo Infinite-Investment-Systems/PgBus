@@ -745,7 +745,9 @@ class Host:
 
         A failed attempt rolls back only its own writes, so the outer transaction stays usable for the
         message log, the reschedule or the dead letter, and a failed attempt's partial writes never commit.
+        The queues its sends recorded for notification are forgotten with them, so a failed attempt wakes nobody.
         """
+        before = self._bus.pending_notifications(conn)
         await conn.execute('SAVEPOINT pgbus_handler_attempt')
         try:
             yield
@@ -754,12 +756,14 @@ class Host:
             raise
         except BaseException:
             await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
+            self._bus.restore_notifications(conn, before)
             raise
         try:
             await conn.execute('RELEASE SAVEPOINT pgbus_handler_attempt')
         except asyncpg.PostgresError:
             # The handler swallowed a database error, leaving the transaction aborted: treat it as a failure.
             await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
+            self._bus.restore_notifications(conn, before)
             raise
 
     async def _call_handler(self, entry: HandlerRegistration, context: HandlerContext, message: Message) -> None:
