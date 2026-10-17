@@ -1,6 +1,7 @@
 """Handlers used by the integration tests. They are registered by dotted path (tests.handlers.<name>)."""
 import asyncio
 import collections
+import logging
 import os
 
 from pgbus import HandlerContext
@@ -143,3 +144,17 @@ CONNECTIONS: "collections.defaultdict[str, list]" = collections.defaultdict(list
 async def sub_pid_handler(context: HandlerContext, message: Message) -> None:
     """Appends the worker's process id to the file named by the payload."""
     _touch(message.payload, str(os.getpid()))
+
+
+# Logging tests: a handler that logs through its own logger, in-process and in a sub-process.
+handler_logger = logging.getLogger("tests.handlers")
+
+
+async def logging_handler(context: HandlerContext, message: Message) -> None:
+    CALLS[message.queue_name].append(message.payload)
+    handler_logger.warning("handling in-process")
+
+
+async def sub_logging_handler(context: HandlerContext, message: Message) -> None:
+    handler_logger.warning("handling in a sub-process")
+

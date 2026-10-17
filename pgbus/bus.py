@@ -474,7 +474,7 @@ class Bus:
             # The registration lookup runs on the same connection, so a send never holds two pool connections.
             reg = await self._get_registration(queue_name, message_type, conn)
             if not reg.is_active:
-                logger.warning('%s@%s is not active; the message waits until it is', message_type, queue_name)
+                logger.debug('%s@%s is paused; the message waits until it is resumed', message_type, queue_name)
             message = Message(key=uuid6.uuid7(), queue_name=queue_name, message_type=message_type,
                               payload=payload, priority=priority, correlation_key=correlation_key)
             async with self._transaction(conn):

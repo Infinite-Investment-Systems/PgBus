@@ -24,6 +24,7 @@ import platform
 import traceback
 from typing import Any, Callable
 
+import pgbus.logging as log_context
 from pgbus.exceptions import NoRetry, SubProcessHandlerError
 from pgbus.metrics import Metrics, NullMetrics, emit
 
@@ -212,7 +213,10 @@ class _ToParentLoggers(logging.Handler):
 def _worker_main(conn: multiprocessing.connection.Connection, log_queue, log_level: int, max_tasks: int,
                  max_rss_mb: float | None) -> None:
     root = logging.getLogger()
-    root.handlers[:] = [logging.handlers.QueueHandler(log_queue)]
+    to_parent = logging.handlers.QueueHandler(log_queue)
+    # The message context travels with each record, so the parent's handlers see the same fields as in-process.
+    log_context.install_context_filter(to_parent)
+    root.handlers[:] = [to_parent]
     root.setLevel(log_level)
     if platform.system() == 'Windows':
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
@@ -229,11 +233,14 @@ def _worker_main(conn: multiprocessing.connection.Connection, log_queue, log_lev
         if task is None:
             return
         handler, context, message = task
+        token = log_context.bind_message(message)
         try:
             asyncio.run(handler(context, message))
             result = SubProcessResult(success=True)
         except Exception as ex:
             result = _failure(ex)
+        finally:
+            log_context.unbind(token)
         tasks += 1
         reason = 'max_tasks' if tasks >= max_tasks else 'rss' if _rss_exceeded(max_rss_mb) else None
         conn.send(dataclasses.replace(result, pid=os.getpid(), recycle=reason is not None, recycle_reason=reason))

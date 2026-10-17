@@ -13,6 +13,7 @@ from typing import Any
 import asyncpg
 
 import pgbus.listener as pgbus_listener
+import pgbus.logging as log_context
 from pgbus.bus import REGISTRATION_CHANNEL, Bus
 from pgbus.context import HandlerContext
 from pgbus.exceptions import HandlerTimeout, NoRetry
@@ -74,6 +75,9 @@ class Host:
         """
         self._connection_string = dsn
         self._logger = logger or logging.getLogger(__name__)
+        # Records logged while a message is handled carry its key, queue, type, correlation key and attempt.
+        for target in (self._logger, logging.getLogger('pgbus.bus'), logging.getLogger('pgbus.process_pool')):
+            log_context.install_context_filter(target)
         self._setting = settings or HostSettings()
         self.registry = registry if registry is not None else Registry()
         self._bus = bus
@@ -156,6 +160,8 @@ class Host:
                     t.cancel()
                 await asyncio.wait(pending)
         await self._close_process_pool()
+        if not self._stopped.is_set():
+            self._logger.info('The host has stopped')
         self._stopped.set()
 
     async def aclose(self) -> None:
@@ -521,6 +527,7 @@ class Host:
 
     async def _process_messages(self, queue_name: str, semaphore: asyncio.Semaphore | None = None):
         exited_normally = False
+        log_context.clear()  # a worker task inherits a copy of the context of whatever launched it
         self._m('worker_started', queue_name)
         try:
             async with self._pool_connection() as conn:
@@ -550,19 +557,22 @@ class Host:
     async def _process_next(self, queue_name: str, conn: asyncpg.connection.Connection) -> bool:
         """Pull and handle one message; False when nothing was due."""
         try:
-            async with conn.transaction():
-                outcome = await self._pull_and_handle(queue_name, conn)
-        except BaseException:
-            self._bus.discard_notifications(conn)
-            raise
-        if outcome is None:
-            return False
-        # Messages the handler sent through the worker's transaction are announced now that it has committed.
-        await self._bus.flush_notifications(conn, mode=self._setting.notify_mode,
-                                            debounce_ms=self._setting.notify_debounce_ms)
-        if outcome is not True:
-            await self._run_leased(*outcome, conn)
-        return True
+            try:
+                async with conn.transaction():
+                    outcome = await self._pull_and_handle(queue_name, conn)
+            except BaseException:
+                self._bus.discard_notifications(conn)
+                raise
+            if outcome is None:
+                return False
+            # Messages the handler sent through the worker's transaction are announced now that it has committed.
+            await self._bus.flush_notifications(conn, mode=self._setting.notify_mode,
+                                                debounce_ms=self._setting.notify_debounce_ms)
+            if outcome is not True:
+                await self._run_leased(*outcome, conn)
+            return True
+        finally:
+            log_context.clear()
 
     async def _pull_and_handle(self, queue_name: str, conn: asyncpg.connection.Connection
                                ) -> None | bool | tuple[HandlerRegistration, RetryPolicy, Message]:
@@ -574,10 +584,12 @@ class Host:
         if message is None:
             return None
         self._found_work(queue_name)
-        await self._start_worker_if_available(queue_name)
+        await self._start_worker_if_available(queue_name)  # before binding: the sibling copies our context
+        log_context.bind_message(message)
         entry = self.registry.get(message.queue_name, message.message_type)
         if entry is None:
             message.attempts += 1
+            log_context.bind_message(message)
             error = _format_exception(NoRetry(
                 f'This host has no handler for {message.message_type}@{message.queue_name}'))
             await self._move_to_dead_letter(message, error, conn)
@@ -592,6 +604,7 @@ class Host:
                              f'probably crashed or hung its host. Not attempted again.', conn)
                 return True
             message.attempts += 1
+            log_context.bind_message(message)
             await conn.execute(
                 """UPDATE pgbus.message
                    SET attempts = $2, locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
@@ -599,6 +612,7 @@ class Host:
                 message.key, message.attempts, self._lease_seconds(entry))
             return entry, policy, message
         message.attempts += 1
+        log_context.bind_message(message)
         await self._run_transactional(entry, policy, message, conn)
         return True
 
@@ -717,9 +731,10 @@ class Host:
                    locked_until = NULL, first_failed_at = COALESCE(first_failed_at, STATEMENT_TIMESTAMP())
                WHERE key = $1""",
             message.key, message.attempts, delay)
-        self._logger.warning('Attempt %d of %d for message %s (%s@%s) failed; retrying in %.2f s: %s',
-                             message.attempts, policy.max_attempts, message.key, message.message_type,
-                             message.queue_name, delay, ex, exc_info=ex)
+        # DEBUG, like everything else per message: the dead letter, if it comes to that, is logged at WARNING.
+        self._logger.debug('Attempt %d of %d for message %s (%s@%s) failed; retrying in %.2f s: %s',
+                           message.attempts, policy.max_attempts, message.key, message.message_type,
+                           message.queue_name, delay, ex, exc_info=ex)
         self._wake_later(message.queue_name, delay)
         return False
 
@@ -845,8 +860,8 @@ class Host:
                    dequeued_at = EXCLUDED.dequeued_at, captured_at = STATEMENT_TIMESTAMP()""",
             message.key, message.dequeued_at, message.attempts, error_message)
         self._logger.warning(
-            'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s)',
-            message.key, message.message_type, message.queue_name, message.attempts)
+            'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s): %s',
+            message.key, message.message_type, message.queue_name, message.attempts, error_summary(error_message))
         self._m('message_dead_lettered', message.queue_name, message.message_type)
         await self._add_to_message_log(message, conn, error_message)
         await self._delete_message(message, conn)
@@ -856,6 +871,18 @@ def _failure_outcome(ex: BaseException, dead_lettered: bool) -> str:
     if dead_lettered:
         return 'dead_lettered'
     return 'timed_out' if isinstance(ex, HandlerTimeout) else 'failed'
+
+
+def error_summary(error: str | None) -> str:
+    """One line for a stored error: the exception line of a traceback, else the first line."""
+    lines = [line for line in (error or '').splitlines() if line.strip()]
+    if not lines:
+        return ''
+    if lines[0].startswith('Traceback'):
+        # The last line that starts at column 0 is "ExceptionType: message" (chained tracebacks end the same way).
+        unindented = [line for line in lines if not line[0].isspace()]
+        return unindented[-1]
+    return lines[0]
 
 
 def _format_exception(ex: BaseException) -> str:
