@@ -7,8 +7,8 @@ from tests.conftest import count, register, registration, running_host, wait_unt
 
 
 def timeout_settings(seconds: float, max_attempts: int = 2) -> HostSettings:
-    return HostSettings(max_attempts=max_attempts, backoff_base_seconds=0.01, timeout_in_minutes=1,
-                             max_workers_per_queue=1, handler_timeout_seconds=seconds)
+    return HostSettings(max_attempts=max_attempts, backoff_base_seconds=0.01, max_workers_per_queue=1,
+                        handler_timeout_seconds=seconds)
 
 
 async def test_in_process_handler_timeout_is_retried_then_dead_lettered(bus, db, prefix):

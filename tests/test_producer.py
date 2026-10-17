@@ -1,6 +1,8 @@
 """Producer side: send, publish, defer, duplicate prevention, pool usage."""
 import datetime
 
+import pytest
+
 from pgbus import Bus, Message
 from tests.conftest import POSTGRES_URL, register, registration
 
@@ -34,11 +36,27 @@ async def test_defer_schedules_in_the_future(bus, db, prefix):
     queue = prefix + "defer"
     await register(bus, registration(queue, "ok_handler"))
 
-    assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=5)
+    assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"),
+                           datetime.timedelta(minutes=5))
+    assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="sooner"), 90.5)
 
-    delay = await db.fetchval(
-        "SELECT scheduled_at - now() FROM pgbus.message WHERE queue_name = $1", queue)
-    assert datetime.timedelta(minutes=4) < delay <= datetime.timedelta(minutes=5)
+    delays = dict(await db.fetch(
+        "SELECT payload, scheduled_at - now() FROM pgbus.message WHERE queue_name = $1", queue))
+    assert datetime.timedelta(minutes=4) < delays["later"] <= datetime.timedelta(minutes=5)
+    assert datetime.timedelta(seconds=85) < delays["sooner"] <= datetime.timedelta(seconds=90.5)
+
+
+async def test_schedule_at_an_aware_datetime(bus, db, prefix):
+    queue = prefix + "schedule"
+    await register(bus, registration(queue, "ok_handler"))
+    at = datetime.datetime(2030, 1, 2, 3, 4, 5, tzinfo=datetime.timezone(datetime.timedelta(hours=-5)))
+
+    assert await bus.schedule(Message(queue_name=queue, message_type="msg", payload="x"), at)
+    assert await db.fetchval("SELECT scheduled_at FROM pgbus.message WHERE queue_name = $1", queue) == at
+    with pytest.raises(ValueError, match="timezone-aware"):
+        await bus.schedule(Message(queue_name=queue, message_type="msg", payload="y"), datetime.datetime(2030, 1, 1))
+    with pytest.raises(ValueError, match="negative"):
+        await bus.defer(Message(queue_name=queue, message_type="msg", payload="z"), -1)
 
 
 async def test_duplicate_payload_is_rejected_when_prevent_duplication(bus, db, prefix):
@@ -61,7 +79,7 @@ async def test_send_publish_defer_reuse_the_pooled_connection(db, prefix):
 
         await bus.send(queue, "msg", payload="a")
         await bus.publish(topic, payload="b")
-        await bus.defer(Message(queue_name=queue, message_type="msg", payload="c"), minutes_in_future=1)
+        await bus.defer(Message(queue_name=queue, message_type="msg", payload="c"), delay=60)
 
         assert await bus.pool.fetchval("SELECT pg_backend_pid()") == pid_before
     finally:

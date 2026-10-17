@@ -27,6 +27,10 @@ else:
 # A retry timer fires this much after the message is due, so a host clock slightly ahead of the database's
 # does not pull it a moment too early.
 _RETRY_WAKE_MARGIN_SECONDS = 0.05
+# Adaptive polling starts here after a queue had work and doubles up to HostSettings.poll_interval_seconds.
+_MIN_POLL_SECONDS = 1.0
+# The listener checks its connection at most this far apart.
+_MAX_KEEPALIVE_SECONDS = 20.0
 
 
 class Host:
@@ -79,6 +83,10 @@ class Host:
         self._wake_pending: dict[str, bool] = {}
         # Per queue, the timer that wakes it when its earliest rescheduled retry is due.
         self._retry_timers: dict[str, asyncio.TimerHandle] = {}
+        # Adaptive polling, per queue: the current delay, and an event that restarts the wait when work is found.
+        self._poll_delay: dict[str, float] = {}
+        self._poll_reset: dict[str, asyncio.Event] = {}
+        self._poll_tasks: list[asyncio.Task] = []
         self._listener_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
@@ -120,6 +128,7 @@ class Host:
             listener_task.cancel()
             # asyncio.wait, not await: it never swallows a cancellation of stop() itself.
             await asyncio.wait({listener_task})
+        await self._cancel_polling()
 
         # Done-callbacks remove tasks from _puller_tasks while we await, so work on a snapshot.
         tasks = [t for t in self._puller_tasks if not t.done()]
@@ -244,9 +253,6 @@ class Host:
         `queue_list` defaults to every queue in the registry. The routing metadata of every registered handler
         is written to pgbus.registration first.
         """
-        if self._setting.timeout_in_minutes <= 0:
-            raise ValueError('timeout_in_minutes should be at least one minute!')
-
         self.registry.validate()
         async with self._pool_connection() as conn:
             await self._bus.check_schema(conn)
@@ -266,6 +272,8 @@ class Host:
         self._check_pool_size(len(queue_list), workers_per_queue)
         self._queue_semaphores = {q: asyncio.Semaphore(workers_per_queue) for q in queue_list}
         self._wake_pending = {q: False for q in queue_list}
+        self._poll_delay = {q: _MIN_POLL_SECONDS for q in queue_list}
+        self._poll_reset = {q: asyncio.Event() for q in queue_list}
 
         listener = pgbus_listener.NotificationListener(self.connect_func(queue_list))
         listening = asyncio.Event()
@@ -273,9 +281,10 @@ class Host:
             listener.run(
                 {q: self._create_notification_handler(q) for q in queue_list},
                 policy=pgbus_listener.ListenPolicy.LAST,
-                notification_timeout=self._setting.timeout_in_minutes * 60,
+                notification_timeout=pgbus_listener.NO_TIMEOUT,  # polling is ours, see _poll_loop
                 max_concurrency_per_channel=workers_per_queue,
                 ready=listening,
+                keepalive_interval=max(1.0, min(self._setting.poll_interval_seconds / 3, _MAX_KEEPALIVE_SECONDS)),
             ),
             name='pgbus.host.listener')
         try:
@@ -285,6 +294,8 @@ class Host:
             if not listener_task.done():
                 for queue_name in queue_list:
                     await self._wake(queue_name)
+                self._poll_tasks = [asyncio.create_task(self._poll_loop(q), name=f'pgbus.host.poll.{q}')
+                                    for q in queue_list]
             # stop() ends the listener by cancelling it; asyncio.wait does not turn that into our own exception.
             await asyncio.wait({listener_task})
             if not listener_task.cancelled():
@@ -293,6 +304,7 @@ class Host:
             if not listener_task.done():
                 listener_task.cancel()
                 await asyncio.wait({listener_task})
+            await self._cancel_polling()
             if self._termination_requested:
                 # stop() is draining the workers; return once it is done.
                 await self._stopped.wait()
@@ -310,6 +322,13 @@ class Host:
                 f'it runs, so the pool needs more connections than workers (max_size of at least '
                 f'{total_workers + 1}, more if the same pool also serves sends outside handlers). '
                 f'Enlarge the pool or lower max_workers_per_queue.')
+
+    async def _cancel_polling(self) -> None:
+        tasks = [t for t in self._poll_tasks if not t.done()]
+        for t in tasks:
+            t.cancel()
+        if tasks:
+            await asyncio.wait(tasks)
 
     async def _cancel_workers(self) -> None:
         tasks = [t for t in self._puller_tasks if not t.done()]
@@ -335,6 +354,30 @@ class Host:
             await self._wake(queue_name)
 
         return notification_handler
+
+    async def _poll_loop(self, queue_name: str) -> None:
+        """Wake the queue on an adaptive schedule, as the backstop for notifications and for deferred messages.
+
+        After a poll the delay doubles, from 1 s up to poll_interval_seconds; a worker that finds work resets it
+        to 1 s (and keeps pulling without waiting while there is work).
+        """
+        reset = self._poll_reset[queue_name]
+        while not self._termination_requested:
+            reset.clear()
+            try:
+                await asyncio.wait_for(reset.wait(), timeout=self._poll_delay[queue_name])
+                continue  # work was found: wait again, with the reset delay
+            except asyncio.TimeoutError:
+                pass
+            self._logger.debug('Polling %s', queue_name)
+            await self._wake(queue_name)
+            self._poll_delay[queue_name] = min(self._poll_delay[queue_name] * 2,
+                                               self._setting.poll_interval_seconds)
+
+    def _found_work(self, queue_name: str) -> None:
+        if self._poll_delay.get(queue_name, _MIN_POLL_SECONDS) > _MIN_POLL_SECONDS:
+            self._poll_delay[queue_name] = _MIN_POLL_SECONDS
+            self._poll_reset[queue_name].set()
 
     async def _wake(self, queue_name: str) -> None:
         self._wake_pending[queue_name] = True
@@ -420,6 +463,7 @@ class Host:
             message = await self._pull_and_lock(queue_name, conn)
             if message is None:
                 return False
+            self._found_work(queue_name)
             await self._start_worker_if_available(queue_name)
             entry = self.registry.get(message.queue_name, message.message_type)
             if entry is None:

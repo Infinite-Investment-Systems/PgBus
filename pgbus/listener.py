@@ -87,12 +87,16 @@ class NotificationListener:
         notification_timeout: float = 30,
         max_concurrency_per_channel: int = 1,
         ready: Optional[asyncio.Event] = None,
+        keepalive_interval: Optional[float] = None,
     ) -> None:
         """Listen until cancelled.
 
         `ready` is set once LISTEN is active on every channel, so the caller can drain existing work knowing
-        that anything sent from then on produces a notification.
+        that anything sent from then on produces a notification. The connection is checked with a round trip
+        every `keepalive_interval` seconds (default: a third of notification_timeout, at least 1 s).
         """
+        if keepalive_interval is None:
+            keepalive_interval = max(1.0, notification_timeout / 3.0)
         queue_per_channel: Dict[str, "asyncio.Queue[Notification]"] = {
             channel: asyncio.Queue() for channel in handler_per_channel.keys()
         }
@@ -100,7 +104,7 @@ class NotificationListener:
         read_notifications_task = asyncio.create_task(
             self._read_notifications(
                 queue_per_channel=queue_per_channel,
-                check_interval=max(1.0, notification_timeout / 3.0),
+                check_interval=keepalive_interval,
                 collapse=policy == ListenPolicy.LAST,
                 ready=ready,
             ),

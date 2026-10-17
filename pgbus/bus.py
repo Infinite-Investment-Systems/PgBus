@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 import hashlib
 import logging
 import uuid
@@ -153,16 +154,18 @@ class Bus:
                               message: Message,
                               registration: Registration,
                               conn: asyncpg.connection.Connection,
-                              minutes_in_future: int = 0) -> bool:
-        """Insert one message; False when duplicate prevention dropped it."""
+                              delay_seconds: float = 0,
+                              at: datetime.datetime | None = None) -> bool:
+        """Insert one message, due at `at` or `delay_seconds` from now; False when duplicate prevention dropped it."""
         key = await conn.fetchval(
             """INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash, deduplicate,
                                          priority, correlation_key, scheduled_at)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP() + ($9 * interval '1 minute'))
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8,
+                      COALESCE($9::timestamptz, STATEMENT_TIMESTAMP() + $10 * interval '1 second'))
                ON CONFLICT (queue_name, message_type, payload_hash) WHERE deduplicate DO NOTHING
                RETURNING key""",
             message.key, message.queue_name, message.message_type, message.payload, payload_hash(message.payload),
-            registration.prevent_duplication, message.priority, message.correlation_key, minutes_in_future)
+            registration.prevent_duplication, message.priority, message.correlation_key, at, float(delay_seconds))
         if key is None:
             logger.debug('An identical message is already queued for %s@%s', message.message_type,
                          message.queue_name)
@@ -207,19 +210,40 @@ class Bus:
 
     async def defer(self,
                     message: Message,
-                    minutes_in_future: int,
+                    delay: datetime.timedelta | float,
                     conn: asyncpg.connection.Connection | None = None) -> bool:
-        """Enqueue a copy of `message` (new key) to become due `minutes_in_future` minutes from now.
+        """Enqueue a copy of `message` (new key) that becomes due `delay` from now (a timedelta or seconds).
 
-        Returns False when duplicate prevention dropped it (see send()).
+        Only message.queue_name, message_type, payload, priority and correlation_key are used. Hosts pick a
+        deferred message up on their adaptive poll, at most HostSettings.poll_interval_seconds after it is
+        due. Returns False when duplicate prevention dropped it (see send()).
         """
+        seconds = delay.total_seconds() if isinstance(delay, datetime.timedelta) else float(delay)
+        if seconds < 0:
+            raise ValueError('delay must not be negative')
+        return await self._enqueue_copy(message, conn, delay_seconds=seconds)
+
+    async def schedule(self,
+                       message: Message,
+                       at: datetime.datetime,
+                       conn: asyncpg.connection.Connection | None = None) -> bool:
+        """Enqueue a copy of `message` (new key) that becomes due at `at`, a timezone-aware datetime.
+
+        A time in the past makes it due at once. Otherwise as defer().
+        """
+        if at.tzinfo is None or at.tzinfo.utcoffset(at) is None:
+            raise ValueError('at must be timezone-aware, e.g. datetime.now(timezone.utc) + timedelta(hours=1)')
+        return await self._enqueue_copy(message, conn, at=at)
+
+    async def _enqueue_copy(self, message: Message, conn: asyncpg.connection.Connection | None, *,
+                            delay_seconds: float = 0, at: datetime.datetime | None = None) -> bool:
         async with self._use(conn) as conn:
             reg = await self._get_registration(message.queue_name, message.message_type, conn)
             message_copy = message.model_copy(update={'key': uuid6.uuid7()})
-            inserted = await self._insert_message(message_copy, reg, conn, minutes_in_future=minutes_in_future)
+            inserted = await self._insert_message(message_copy, reg, conn, delay_seconds=delay_seconds, at=at)
         if inserted:
-            logger.debug("Message %s@%s has been deferred by %s minutes",
-                         message.message_type, message.queue_name, minutes_in_future)
+            logger.debug('Message %s (%s@%s) is due %s', message_copy.key, message.message_type,
+                         message.queue_name, at or f'in {delay_seconds} s')
         return inserted
 
     async def requeue_dead_letters(self,

@@ -100,10 +100,12 @@ await bus.publish("orders", payload="created", priority=0)
 
 ### 5) Defer a message
 ```python
+from datetime import datetime, timedelta, timezone
 from pgbus import Message
 
 msg = Message(queue_name="demo_queue", message_type="print", payload="later")
-await bus.defer(msg, minutes_in_future=5)
+await bus.defer(msg, timedelta(minutes=5))      # or seconds: bus.defer(msg, 300)
+await bus.schedule(msg, datetime(2030, 1, 1, tzinfo=timezone.utc))
 ```
 
 ## Handler options
@@ -135,7 +137,7 @@ Every pool acquire is bounded: `Bus(..., acquire_timeout=30)` / `Bus.from_connec
 `HostSettings` (can be passed to `Host`):
 - `max_attempts` (default 4), `backoff_base_seconds` (default 2), `backoff_factor` (default 2), `max_backoff_seconds` (default 300): the default retry policy. A message is attempted at most `max_attempts` times; after failed attempt *n* it is rescheduled `min(backoff_base_seconds * backoff_factor ** (n - 1), max_backoff_seconds)` seconds later, without holding a lock or a transaction in between. A registration can override any of them with `retry_policy=RetryPolicy(...)`.
 - `lease_seconds` (default 60): how long a leased-mode claim lasts. The host renews it while the handler runs, so this is how long a message stays invisible after its host died.
-- `timeout_in_minutes` (default 1, minimum 1): how long a queue may go without a notification before the host polls it anyway. This is also the worst-case latency for deferred messages and for messages requeued from the dead-letter queue, because neither sends a notification when it becomes due.
+- `poll_interval_seconds` (default 60, minimum 1): the longest a queue goes without being polled. Polling is adaptive: after a poll that finds nothing the next one comes 1 s later, then 2, 4, ... up to this interval, and finding work resets it to 1 s. It bounds the latency of deferred messages and of anything sent without a notification.
 - `max_workers_per_queue` (default 1): the most workers a queue runs at once. Workers are added as backlog is found, up to this limit.
 - `handler_timeout_seconds` (default `None`, no limit): limit for one handler attempt. An attempt that runs longer is cancelled (its writes roll back; a sub-process handler's child is killed) and counts as a failed attempt, so it is rescheduled and eventually dead-lettered with a `HandlerTimeout`.
 - `pool_acquire_timeout_seconds` (default 30): how long the host waits for a pool connection before raising `PoolAcquireTimeout`.

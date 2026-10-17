@@ -61,7 +61,11 @@ class HostSettings(BaseSettings):
     # Leased mode: how long a claim lasts. The host renews it every lease_seconds / 3 while the handler runs,
     # so this is how long a message stays invisible after its host died.
     lease_seconds: float = Field(default=60, gt=0)
-    timeout_in_minutes: int = Field(default=1)
+    # The longest a queue goes without being polled. Polling is adaptive: after a poll that finds nothing the
+    # next one comes 1 s later, then 2, 4, ... up to this interval; finding work resets it to 1 s. It bounds
+    # the latency of deferred messages and of anything sent without a notification (notify_mode "off",
+    # forgotten flush_notifications()).
+    poll_interval_seconds: float = Field(default=60, ge=1)
     max_workers_per_queue: int = Field(default=1, ge=1)
     # Per-attempt limit for a handler, in seconds. An attempt that runs longer is cancelled (a sub-process
     # handler's child is killed) and counts as a failed attempt. None means no limit.

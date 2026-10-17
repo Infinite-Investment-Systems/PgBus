@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import datetime
 from typing import TYPE_CHECKING, Any, AsyncIterator
 
 import asyncpg
@@ -90,9 +91,16 @@ class HandlerContext:
             return await bus.publish(topic_name=topic_name, payload=payload, priority=priority,
                                      correlation_key=correlation_key, conn=c)
 
-    async def defer(self, message: Message, minutes_in_future: int,
+    async def defer(self, message: Message, delay: datetime.timedelta | float,
                     conn: asyncpg.connection.Connection | None = None) -> bool:
         """bus.defer() on the worker's connection unless `conn` is given."""
         bus = self._require_bus()
         async with self._connection_for(conn) as c:
-            return await bus.defer(message=message, minutes_in_future=minutes_in_future, conn=c)
+            return await bus.defer(message=message, delay=delay, conn=c)
+
+    async def schedule(self, message: Message, at: datetime.datetime,
+                       conn: asyncpg.connection.Connection | None = None) -> bool:
+        """bus.schedule() on the worker's connection unless `conn` is given."""
+        bus = self._require_bus()
+        async with self._connection_for(conn) as c:
+            return await bus.schedule(message=message, at=at, conn=c)

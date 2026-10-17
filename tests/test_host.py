@@ -68,7 +68,7 @@ async def test_deferred_message_is_not_processed_early(bus, db, prefix, settings
     await register(bus, registration(queue, "ok_handler"))
 
     async with running_host(bus, db, [queue], settings):
-        await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=1)
+        await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), delay=60)
         await bus.send(queue, "msg", payload="now")
         assert await wait_until(lambda: count(db, "message_log", queue))
         await asyncio.sleep(2)
@@ -240,7 +240,7 @@ async def test_listener_reconnects_after_its_backend_is_terminated(bus, db, pref
             pid = await listener_pid(db, [queue])
             return pid is not None and pid != old_pid
 
-        # keepalive interval (20 s for a 1-minute timeout) plus at most 7.5 s of back-off
+        # keepalive interval (20 s for the default 60 s poll interval) plus at most 7.5 s of back-off
         assert await wait_until(reconnected, timeout=45)
         await bus.send(queue, "msg", payload="after reconnect")
         assert await wait_until(lambda: count(db, "message_log", queue), timeout=10)
@@ -252,10 +252,10 @@ async def test_message_sent_while_worker_sees_empty_queue_is_not_lost(bus, db, p
     """P1-2: a NOTIFY that arrives while the only worker is exiting after an empty pull still gets processed."""
     queue = prefix + "wakeup"
     await register(bus, registration(queue, "ok_handler"))
-    # A poll timeout far beyond the test's patience, so only the wake-up path can deliver the second message.
-    slow_poll = HostSettings(max_attempts=1, timeout_in_minutes=10, max_workers_per_queue=1)
+    # No polling, so only the wake-up path can deliver the second message.
+    slow_poll = HostSettings(max_attempts=1, poll_interval_seconds=600, max_workers_per_queue=1)
 
-    async with running_host(bus, db, [queue], slow_poll) as host:
+    async with running_host(bus, db, [queue], slow_poll, polling=False) as host:
         original_pull = host._pull_and_lock
         raced = False
 
@@ -284,8 +284,7 @@ async def test_workers_grow_with_the_backlog_up_to_the_limit(bus, db, prefix):
     await register(bus, registration(queue, "concurrency_handler"))
     for _ in range(6):
         await bus.send(queue, "msg", payload="1")
-    three_workers = HostSettings(max_attempts=1, timeout_in_minutes=1,
-                                      max_workers_per_queue=3)
+    three_workers = HostSettings(max_attempts=1, max_workers_per_queue=3)
 
     async with running_host(bus, db, [queue], three_workers) as host:
         assert await wait_until(lambda: count(db, "message_log", queue, expected=6), timeout=15)
@@ -306,7 +305,7 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
     """P1-2: a NOTIFY arriving after the worker's final wake check, while it still holds its permit, is not lost."""
     queue = prefix + "lateexit"
     await register(bus, registration(queue, "ok_handler"))
-    slow_poll = HostSettings(max_attempts=1, timeout_in_minutes=10, max_workers_per_queue=1)
+    slow_poll = HostSettings(max_attempts=1, poll_interval_seconds=600, max_workers_per_queue=1)
     original_connection = bus.connection
     raced = False
 
@@ -322,7 +321,7 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
                 await asyncio.sleep(1)
 
     bus.connection = connection_that_pauses_on_exit
-    async with running_host(bus, db, [queue], slow_poll):
+    async with running_host(bus, db, [queue], slow_poll, polling=False):
         await bus.send(queue, "msg", payload="first")
         assert await wait_until(lambda: count(db, "message_log", queue, expected=2), timeout=10)
 

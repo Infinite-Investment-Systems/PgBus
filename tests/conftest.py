@@ -77,7 +77,7 @@ async def bus():
 
 @pytest.fixture
 def settings():
-    return HostSettings(max_attempts=3, backoff_base_seconds=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
+    return HostSettings(max_attempts=3, backoff_base_seconds=0.01, max_workers_per_queue=1)
 
 
 # The handlers of the running test; every host the test creates uses this registry.
@@ -134,9 +134,15 @@ async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
 
 
 @contextlib.asynccontextmanager
-async def running_host(bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings):
-    """Run Host.start() in the background until its listener connection is up."""
+async def running_host(bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings,
+                       polling: bool = True):
+    """Run Host.start() in the background until its listener connection is up.
+
+    polling=False turns the adaptive poll off, so only notifications (and retry timers) wake the queues.
+    """
     host = new_host(bus, settings)
+    if not polling:
+        host._poll_loop = _no_polling
     task = await start_host(host, db, queues)
     try:
         yield host
@@ -156,3 +162,7 @@ async def _has_listener(db, queues, task) -> bool:
     if task.done():
         task.result()  # surface start() failures
     return await listener_pid(db, queues) is not None
+
+
+async def _no_polling(queue_name: str) -> None:
+    await asyncio.Event().wait()
