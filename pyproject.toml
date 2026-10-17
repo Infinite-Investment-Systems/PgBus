@@ -32,11 +32,16 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+prometheus = ["prometheus-client>=0.17"]
+opentelemetry = ["opentelemetry-api>=1.20"]
 dev = [
     "pytest",
     "pytest-asyncio",
     "coloredlogs",
     "python-dotenv",
+    "prometheus-client>=0.17",
+    "opentelemetry-api>=1.20",
+    "opentelemetry-sdk>=1.20",
 ]
 
 [project.urls]

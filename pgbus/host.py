@@ -6,6 +6,7 @@ import contextlib
 import logging
 import signal
 import sys
+import time
 import traceback
 from typing import Any
 
@@ -15,6 +16,7 @@ import pgbus.listener as pgbus_listener
 from pgbus.bus import REGISTRATION_CHANNEL, Bus
 from pgbus.context import HandlerContext
 from pgbus.exceptions import HandlerTimeout, NoRetry
+from pgbus.metrics import Metrics, emit
 from pgbus.models import HostSettings, Message, Registration
 from pgbus.process_pool import ProcessPool
 from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
@@ -57,7 +59,8 @@ class Host:
                  *,
                  registry: Registry | None = None,
                  state: Any | None = None,
-                 logger: logging.Logger | None = None):
+                 logger: logging.Logger | None = None,
+                 metrics: Metrics | None = None):
         """
         Args:
             bus: The Bus whose pool the workers use.
@@ -67,12 +70,14 @@ class Host:
             registry: The handlers; a new empty Registry when omitted (fill it with host.register()).
             state: Any object, handed to in-process handlers as context.state.
             logger: Logger for the host; the "pgbus.host" logger when omitted.
+            metrics: Instrumentation hooks (see pgbus.metrics); the bus's metrics when omitted.
         """
         self._connection_string = dsn
         self._logger = logger or logging.getLogger(__name__)
         self._setting = settings or HostSettings()
         self.registry = registry if registry is not None else Registry()
         self._bus = bus
+        self._metrics: Metrics = metrics if metrics is not None else bus.metrics
         self._state = state
         self._termination_requested = False
         self._puller_tasks: list[asyncio.Task] = []
@@ -108,6 +113,9 @@ class Host:
         `await host.sync_registrations()` (producers validate sends against that table).
         """
         return self.registry.register(queue_name, message_type, handler, **options)
+
+    def _m(self, hook: str, *args: Any) -> None:
+        emit(self._metrics, hook, *args)
 
     def _pool_connection(self):
         return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
@@ -311,6 +319,8 @@ class Host:
                     await self._wake(queue_name)
                 self._poll_tasks = [asyncio.create_task(self._poll_loop(q), name=f'pgbus.host.poll.{q}')
                                     for q in queue_list]
+                if self._setting.metrics_sample_interval_seconds:
+                    self._poll_tasks.append(asyncio.create_task(self._sample_loop(), name='pgbus.host.sampler'))
             # stop() ends the listener by cancelling it; asyncio.wait does not turn that into our own exception.
             await asyncio.wait({listener_task})
             if not listener_task.cancelled():
@@ -345,7 +355,8 @@ class Host:
             self._process_pool = ProcessPool(s.subprocess_pool_size or max(1, len(self._queues)),
                                              max_tasks_per_child=s.max_tasks_per_child,
                                              max_rss_mb=s.subprocess_max_rss_mb,
-                                             start_method=s.subprocess_start_method)
+                                             start_method=s.subprocess_start_method,
+                                             metrics=self._metrics)
         return self._process_pool
 
     async def _close_process_pool(self) -> None:
@@ -403,6 +414,20 @@ class Host:
             await self._wake(queue_name)
             self._poll_delay[queue_name] = min(self._poll_delay[queue_name] * 2,
                                                self._setting.poll_interval_seconds)
+
+    async def _sample_loop(self) -> None:
+        """Report the depth and oldest-message age of every consumed queue every metrics_sample_interval_seconds."""
+        interval = self._setting.metrics_sample_interval_seconds
+        while not self._termination_requested:
+            try:
+                async with self._pool_connection() as conn:
+                    stats = await self._bus.due_stats(self._queues, conn)
+                for queue_name, (depth, age) in stats.items():
+                    self._m('queue_depth', queue_name, depth)
+                    self._m('oldest_message_age', queue_name, age)
+            except Exception:
+                self._logger.warning('Could not sample queue depths', exc_info=True)
+            await asyncio.sleep(interval)
 
     def _found_work(self, queue_name: str) -> None:
         if self._poll_delay.get(queue_name, _MIN_POLL_SECONDS) > _MIN_POLL_SECONDS:
@@ -496,6 +521,7 @@ class Host:
 
     async def _process_messages(self, queue_name: str, semaphore: asyncio.Semaphore | None = None):
         exited_normally = False
+        self._m('worker_started', queue_name)
         try:
             async with self._pool_connection() as conn:
                 # Loop until the queue has nothing due.
@@ -509,6 +535,7 @@ class Host:
                         exited_normally = True
                         return
         finally:
+            self._m('worker_stopped', queue_name)
             if semaphore:
                 semaphore.release()
                 # A notification during the awaits after the wake check above (returning the connection to the
@@ -579,18 +606,30 @@ class Host:
                                  conn: asyncpg.connection.Connection) -> None:
         """Run the handler inside the worker's transaction; the caller commits."""
         context = HandlerContext(settings=self._setting, bus=self._bus, connection=conn, state=self._state)
+        started = self._handler_started(message)
         try:
             async with self._attempt_savepoint(conn):
                 await self._call_handler(entry, context, message.model_copy(deep=True))
         except asyncio.CancelledError:
+            self._handler_finished(message, 'cancelled', time.perf_counter() - started)
             self._logger.warning('Handling of message %s (%s@%s) was cancelled; it was rolled back',
                                  message.key, message.message_type, message.queue_name)
             raise
         except Exception as ex:
-            await self._record_failure(message, policy, ex, _format_exception(ex), conn)
+            duration = time.perf_counter() - started
+            dead = await self._record_failure(message, policy, ex, _format_exception(ex), conn)
+            self._handler_finished(message, _failure_outcome(ex, dead), duration)
             return
+        self._handler_finished(message, 'ok', time.perf_counter() - started)
         await self._add_to_message_log(message, conn)
         await self._delete_message(message, conn)
+
+    def _handler_started(self, message: Message) -> float:
+        self._m('handler_started', message.queue_name, message.message_type, message.attempts)
+        return time.perf_counter()
+
+    def _handler_finished(self, message: Message, outcome: str, duration: float) -> None:
+        self._m('handler_finished', message.queue_name, message.message_type, outcome, duration, message.attempts)
 
     async def _run_leased(self, entry: HandlerRegistration, policy: RetryPolicy, message: Message,
                           conn: asyncpg.connection.Connection) -> None:
@@ -602,6 +641,7 @@ class Host:
         context = HandlerContext(settings=self._setting, bus=self._bus, state=self._state,
                                  idle_connection=conn, idle_connection_lock=lock)
         failure: tuple[Exception, str] | None = None
+        started = self._handler_started(message)
         try:
             try:
                 await self._call_handler(entry, context, message.model_copy(deep=True))
@@ -609,13 +649,16 @@ class Host:
                 renewal.cancel()
                 await asyncio.wait({renewal})
         except asyncio.CancelledError:
+            self._handler_finished(message, 'cancelled', time.perf_counter() - started)
             self._logger.warning('Handling of message %s (%s@%s) was cancelled; releasing its lease',
                                  message.key, message.message_type, message.queue_name)
             await self._release_lease(message, token, conn)
             raise
         except Exception as ex:
             failure = (ex, _format_exception(ex))
+        duration = time.perf_counter() - started
 
+        dead = False
         async with conn.transaction():
             owned = await conn.fetchval(
                 "SELECT TRUE FROM pgbus.message WHERE key = $1 AND attempts = $2 FOR UPDATE", message.key, token)
@@ -623,12 +666,12 @@ class Host:
                 self._logger.warning('Message %s (%s@%s) was claimed again after its lease expired; this '
                                      'attempt\'s outcome is discarded', message.key, message.message_type,
                                      message.queue_name)
-                return
-            if failure is None:
+            elif failure is None:
                 await self._add_to_message_log(message, conn)
                 await self._delete_message(message, conn)
             else:
-                await self._record_failure(message, policy, *failure, conn)
+                dead = await self._record_failure(message, policy, *failure, conn)
+        self._handler_finished(message, 'ok' if failure is None else _failure_outcome(failure[0], dead), duration)
 
     def _lease_seconds(self, entry: HandlerRegistration) -> float:
         return entry.lease_seconds or self._setting.lease_seconds
@@ -640,10 +683,12 @@ class Host:
             await asyncio.sleep(lease_seconds / 3)
             try:
                 async with lock:
-                    await conn.execute(
+                    status = await conn.execute(
                         """UPDATE pgbus.message SET locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
                            WHERE key = $1 AND attempts = $2""",
                         message.key, token, lease_seconds)
+                if status == 'UPDATE 1':
+                    self._m('lease_renewed', message.queue_name)
             except (asyncpg.PostgresError, OSError):
                 self._logger.warning('Could not renew the lease of message %s', message.key, exc_info=True)
 
@@ -660,11 +705,11 @@ class Host:
                                  'lease expires', message.key, exc_info=True)
 
     async def _record_failure(self, message: Message, policy: RetryPolicy, ex: Exception, error: str,
-                              conn: asyncpg.connection.Connection) -> None:
-        """Dead-letter the message, or reschedule it after its back-off; inside the caller's transaction."""
+                              conn: asyncpg.connection.Connection) -> bool:
+        """Dead-letter the message (True), or reschedule it after its back-off; inside the caller's transaction."""
         if isinstance(ex, NoRetry) or message.attempts >= policy.max_attempts:
             await self._move_to_dead_letter(message, error, conn)
-            return
+            return True
         delay = policy.backoff_seconds(message.attempts)
         await conn.execute(
             """UPDATE pgbus.message
@@ -676,6 +721,7 @@ class Host:
                              message.attempts, policy.max_attempts, message.key, message.message_type,
                              message.queue_name, delay, ex, exc_info=ex)
         self._wake_later(message.queue_name, delay)
+        return False
 
     @contextlib.asynccontextmanager
     async def _attempt_savepoint(self, conn: asyncpg.connection.Connection):
@@ -738,7 +784,8 @@ class Host:
         # Paused (is_active = false) types come from the host's flags, so the pull needs no join.
         row = await conn.fetchrow(
             """SELECT m.key, m.queue_name, m.message_type, m.payload, m.priority, m.correlation_key,
-                      m.enqueued_at, m.scheduled_at, m.attempts, STATEMENT_TIMESTAMP() AS dequeued_at
+                      m.enqueued_at, m.scheduled_at, m.attempts, m.locked_until,
+                      STATEMENT_TIMESTAMP() AS dequeued_at
                FROM pgbus.message m
                WHERE m.queue_name = $1
                  AND m.scheduled_at <= STATEMENT_TIMESTAMP()
@@ -752,7 +799,12 @@ class Host:
             self._logger.debug('No messages were found in %s', queue_name)
             return None
         self._logger.debug('Pulled message %s from %s', row['key'], queue_name)
-        return Message.model_construct(**row)
+        data = dict(row)
+        self._m('message_pulled', queue_name, data['message_type'])
+        if data.pop('locked_until') is not None:
+            # Only an expired claim leaves locked_until set: settling, rescheduling and releasing clear it.
+            self._m('lease_expired', queue_name)
+        return Message.model_construct(**data)
 
     async def _add_to_message_log(self,
                                   message: Message,
@@ -795,8 +847,15 @@ class Host:
         self._logger.warning(
             'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s)',
             message.key, message.message_type, message.queue_name, message.attempts)
+        self._m('message_dead_lettered', message.queue_name, message.message_type)
         await self._add_to_message_log(message, conn, error_message)
         await self._delete_message(message, conn)
+
+
+def _failure_outcome(ex: BaseException, dead_lettered: bool) -> str:
+    if dead_lettered:
+        return 'dead_lettered'
+    return 'timed_out' if isinstance(ex, HandlerTimeout) else 'failed'
 
 
 def _format_exception(ex: BaseException) -> str:

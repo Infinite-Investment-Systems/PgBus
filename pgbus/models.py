@@ -89,6 +89,9 @@ class HostSettings(BaseSettings):
     # pgbus_registration_changed notification arrives.
     registration_ttl_seconds: float = Field(default=60, ge=0)
     notify_debounce_ms: float | None = Field(default=None, ge=0)
+    # Report queue_depth and oldest_message_age (see pgbus.metrics) for every consumed queue this often, in
+    # seconds; None (the default) samples nothing. Each sample is one query on a pool connection.
+    metrics_sample_interval_seconds: float | None = Field(default=None, gt=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_",

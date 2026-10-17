@@ -25,6 +25,7 @@ import traceback
 from typing import Any, Callable
 
 from pgbus.exceptions import NoRetry, SubProcessHandlerError
+from pgbus.metrics import Metrics, NullMetrics, emit
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +42,7 @@ class SubProcessResult:
     traceback: str | None = None
     pid: int = 0
     recycle: bool = False  # the worker exits after this task
+    recycle_reason: str | None = None  # "max_tasks" or "rss" when recycle is set
 
 
 class _Worker:
@@ -57,7 +59,7 @@ class ProcessPool:
     """Runs handlers in worker processes, at most `size` at a time (plus "fresh" ones, which have their own)."""
 
     def __init__(self, size: int, *, max_tasks_per_child: int = 100, max_rss_mb: float | None = None,
-                 start_method: str | None = "spawn"):
+                 start_method: str | None = "spawn", metrics: Metrics | None = None):
         if size < 1:
             raise ValueError('size must be at least 1')
         if max_tasks_per_child < 1:
@@ -65,6 +67,7 @@ class ProcessPool:
         self.size = size
         self.max_tasks_per_child = max_tasks_per_child
         self.max_rss_mb = max_rss_mb
+        self.metrics: Metrics = metrics if metrics is not None else NullMetrics()
         self._mp = multiprocessing.get_context(start_method)
         self._slots = asyncio.Semaphore(size)
         self._idle: list[_Worker] = []
@@ -99,14 +102,21 @@ class ProcessPool:
             worker = self._idle.pop() if self._idle else await self._spawn(self.max_tasks_per_child)
             self._busy.add(worker)
             keep = False
+            reason = 'killed'  # unless the exchange below returns
             try:
                 result = await self._exchange(worker, handler, context, message)
                 keep = not result.recycle and not self._closed
+                reason = result.recycle_reason or 'closed'
+            except SubProcessHandlerError:
+                reason = 'crashed'
+                raise
             finally:
                 self._busy.discard(worker)
                 if keep:
                     self._idle.append(worker)
                 else:
+                    if reason != 'closed':
+                        emit(self.metrics, 'process_pool_worker_recycled', reason)
                     await self._retire(worker)
         _raise_for(result)
 
@@ -225,9 +235,9 @@ def _worker_main(conn: multiprocessing.connection.Connection, log_queue, log_lev
         except Exception as ex:
             result = _failure(ex)
         tasks += 1
-        recycle = tasks >= max_tasks or _rss_exceeded(max_rss_mb)
-        conn.send(dataclasses.replace(result, pid=os.getpid(), recycle=recycle))
-        if recycle:
+        reason = 'max_tasks' if tasks >= max_tasks else 'rss' if _rss_exceeded(max_rss_mb) else None
+        conn.send(dataclasses.replace(result, pid=os.getpid(), recycle=reason is not None, recycle_reason=reason))
+        if reason is not None:
             return
 
 
