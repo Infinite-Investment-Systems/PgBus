@@ -458,41 +458,57 @@ class Host:
 
     async def _process_next(self, queue_name: str, conn: asyncpg.connection.Connection) -> bool:
         """Pull and handle one message; False when nothing was due."""
-        leased: tuple[HandlerRegistration, RetryPolicy, Message] | None = None
-        async with conn.transaction():
-            message = await self._pull_and_lock(queue_name, conn)
-            if message is None:
-                return False
-            self._found_work(queue_name)
-            await self._start_worker_if_available(queue_name)
-            entry = self.registry.get(message.queue_name, message.message_type)
-            if entry is None:
-                message.attempts += 1
-                error = _format_exception(NoRetry(
-                    f'This host has no handler for {message.message_type}@{message.queue_name}'))
-                await self._move_to_dead_letter(message, error, conn)
+        try:
+            async with conn.transaction():
+                outcome = await self._pull_and_handle(queue_name, conn)
+        except BaseException:
+            self._bus.discard_notifications(conn)
+            raise
+        if outcome is None:
+            return False
+        # Messages the handler sent through the worker's transaction are announced now that it has committed.
+        await self._bus.flush_notifications(conn, mode=self._setting.notify_mode,
+                                            debounce_ms=self._setting.notify_debounce_ms)
+        if outcome is not True:
+            await self._run_leased(*outcome, conn)
+        return True
+
+    async def _pull_and_handle(self, queue_name: str, conn: asyncpg.connection.Connection
+                               ) -> None | bool | tuple[HandlerRegistration, RetryPolicy, Message]:
+        """Inside the worker's transaction: pull one message and handle it (transactional) or claim it (leased).
+
+        Returns None when nothing was due, True when the message was settled, or what _run_leased needs.
+        """
+        message = await self._pull_and_lock(queue_name, conn)
+        if message is None:
+            return None
+        self._found_work(queue_name)
+        await self._start_worker_if_available(queue_name)
+        entry = self.registry.get(message.queue_name, message.message_type)
+        if entry is None:
+            message.attempts += 1
+            error = _format_exception(NoRetry(
+                f'This host has no handler for {message.message_type}@{message.queue_name}'))
+            await self._move_to_dead_letter(message, error, conn)
+            return True
+        policy = entry.retry_policy.resolve(self._setting)
+        if entry.execution_mode == 'leased':
+            if message.attempts >= policy.max_attempts:
+                # Every attempt so far ended with an expired lease: the handler (or its host) never
+                # reported back, most likely because it crashed the process.
+                await self._move_to_dead_letter(
+                    message, f'The lease expired {message.attempts} time(s) without a result; the handler '
+                             f'probably crashed or hung its host. Not attempted again.', conn)
                 return True
-            policy = entry.retry_policy.resolve(self._setting)
-            if entry.execution_mode == 'leased':
-                if message.attempts >= policy.max_attempts:
-                    # Every attempt so far ended with an expired lease: the handler (or its host) never
-                    # reported back, most likely because it crashed the process.
-                    await self._move_to_dead_letter(
-                        message, f'The lease expired {message.attempts} time(s) without a result; the handler '
-                                 f'probably crashed or hung its host. Not attempted again.', conn)
-                    return True
-                message.attempts += 1
-                await conn.execute(
-                    """UPDATE pgbus.message
-                       SET attempts = $2, locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
-                       WHERE key = $1""",
-                    message.key, message.attempts, self._lease_seconds(entry))
-                leased = (entry, policy, message)
-            else:
-                message.attempts += 1
-                await self._run_transactional(entry, policy, message, conn)
-        if leased is not None:
-            await self._run_leased(*leased, conn)
+            message.attempts += 1
+            await conn.execute(
+                """UPDATE pgbus.message
+                   SET attempts = $2, locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
+                   WHERE key = $1""",
+                message.key, message.attempts, self._lease_seconds(entry))
+            return entry, policy, message
+        message.attempts += 1
+        await self._run_transactional(entry, policy, message, conn)
         return True
 
     async def _run_transactional(self, entry: HandlerRegistration, policy: RetryPolicy, message: Message,

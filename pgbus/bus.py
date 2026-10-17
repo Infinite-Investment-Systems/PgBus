@@ -7,7 +7,8 @@ import datetime
 import hashlib
 import logging
 import uuid
-from typing import AsyncIterator, Iterable
+import weakref
+from typing import AsyncIterator, Iterable, Literal
 
 import asyncpg
 import uuid6
@@ -18,6 +19,9 @@ from pgbus.models import Message, Registration
 
 _DEFAULT = object()
 
+NotifyMode = Literal["after_commit", "debounced", "off"]
+NOTIFY_MODES = ("after_commit", "debounced", "off")
+
 logger = logging.getLogger(__name__)
 
 
@@ -26,25 +30,56 @@ def payload_hash(payload: str) -> bytes:
     return hashlib.sha256(payload.encode('utf-8')).digest()
 
 
+def _raw_connection(conn: asyncpg.connection.Connection) -> asyncpg.connection.Connection:
+    """The asyncpg Connection behind a pool proxy (proxies cannot be weakly referenced)."""
+    return getattr(conn, '_con', None) or conn
+
+
 class Bus:
     """Producer API on top of an asyncpg pool.
 
     Every method takes an optional `conn`. Without it the bus borrows a pool connection for the call. With
     it the work runs on that connection, so the new message commits or rolls back with the caller's
     transaction (and, inside a handler, with the handler's own message).
+
+    Notifications: hosts are woken by one NOTIFY per queue, sent with an empty payload after the inserting
+    transaction has committed, in a separate tiny transaction with synchronous_commit off, so the database-wide
+    NOTIFY commit lock is never held across a real commit. When PgBus owns the transaction (no conn=, or a
+    conn= outside any transaction) it does this itself. When the caller's transaction is open on conn=, the
+    queues are remembered on the connection and the caller sends them with `await
+    bus.flush_notifications(conn)` after COMMIT; forgetting it only costs latency, because hosts poll.
     """
 
-    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30):
+    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30, *,
+                 notify_mode: NotifyMode = "after_commit", notify_debounce_ms: float = 50):
         """
         Args:
             pg_pool: The asyncpg pool used whenever a call is made without conn=.
             acquire_timeout: Seconds to wait for a free pool connection before raising PoolAcquireTimeout;
                              None waits forever.
+            notify_mode: "after_commit" (default): one NOTIFY per queue after each commit. "debounced": at
+                         most one NOTIFY per queue every notify_debounce_ms in this process, with a trailing
+                         one so the last message of a burst is announced. "off": never notify; hosts find
+                         messages by polling.
+            notify_debounce_ms: The window of "debounced" mode.
         """
+        if notify_mode not in NOTIFY_MODES:
+            raise ValueError(f'notify_mode must be one of {NOTIFY_MODES}, not {notify_mode!r}')
+        if notify_debounce_ms < 0:
+            raise ValueError('notify_debounce_ms must not be negative')
         self.pool = pg_pool
         self.acquire_timeout = acquire_timeout
+        self.notify_mode: NotifyMode = notify_mode
+        self.notify_debounce_ms = notify_debounce_ms
         self.registration_map: dict[str, Registration] = dict()
         self._schema_checked = False
+        # Queues touched by sends inside a transaction PgBus does not own, per connection.
+        self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = \
+            weakref.WeakKeyDictionary()
+        # Debounced mode: when each queue was last notified, and the trailing notifications still to send.
+        self._last_notified: dict[str, float] = {}
+        self._trailing: dict[str, float] = {}
+        self._trailing_task: asyncio.Task | None = None
 
     @classmethod
     async def from_connection_string(cls,
@@ -53,7 +88,9 @@ class Bus:
                                      min_pool_size: int = 1,
                                      max_pool_size: int = 10,
                                      acquire_timeout: float | None = 30,
-                                     check_schema: bool = True) -> Bus:
+                                     check_schema: bool = True,
+                                     notify_mode: NotifyMode = "after_commit",
+                                     notify_debounce_ms: float = 50) -> Bus:
         """Create a Bus with its own pool.
 
         Args:
@@ -64,13 +101,15 @@ class Bus:
             acquire_timeout: Seconds to wait for a free pool connection; None waits forever.
             check_schema: Raise SchemaVersionMismatch right away when the database schema is not the version
                           this release needs (otherwise the first registration lookup checks it).
+            notify_mode, notify_debounce_ms: See Bus().
         """
         pool = await asyncpg.create_pool(connection_string,
                                          statement_cache_size=0,
                                          server_settings={'application_name': pool_name},
                                          min_size=min_pool_size,
                                          max_size=max_pool_size)
-        bus = cls(pg_pool=pool, acquire_timeout=acquire_timeout)
+        bus = cls(pg_pool=pool, acquire_timeout=acquire_timeout, notify_mode=notify_mode,
+                  notify_debounce_ms=notify_debounce_ms)
         if check_schema:
             try:
                 await bus.check_schema()
@@ -80,7 +119,16 @@ class Bus:
         return bus
 
     async def close(self) -> None:
-        """Close the pool."""
+        """Send any trailing debounced notifications, then close the pool."""
+        task = self._trailing_task
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.wait({task})
+        if self._trailing:
+            queues, self._trailing = list(self._trailing), {}
+            with contextlib.suppress(Exception):
+                async with self.connection() as conn:
+                    await self._notify_now(conn, queues)
         await self.pool.close()
 
     async def __aenter__(self) -> Bus:
@@ -125,6 +173,106 @@ class Bus:
             async with self.connection() as pooled:
                 yield pooled
 
+    # ----------------------------------------------------------------------------------------------------------
+    # Notifications
+
+    @contextlib.asynccontextmanager
+    async def _transaction(self, conn: asyncpg.connection.Connection) -> AsyncIterator[None]:
+        """A transaction on `conn`; when PgBus starts it (conn is in no transaction yet), notify after COMMIT."""
+        owned = not conn.is_in_transaction()
+        try:
+            async with conn.transaction():
+                yield
+        except BaseException:
+            if owned:
+                self.discard_notifications(conn)
+            raise
+        if owned:
+            await self.flush_notifications(conn)
+
+    def _touch(self, conn: asyncpg.connection.Connection, queue_name: str) -> None:
+        """Remember that a message for `queue_name` was inserted in the transaction open on `conn`."""
+        self._pending.setdefault(_raw_connection(conn), set()).add(queue_name)
+
+    def discard_notifications(self, conn: asyncpg.connection.Connection) -> None:
+        """Forget the notifications remembered on `conn`, after its transaction rolled back."""
+        self._pending.pop(_raw_connection(conn), None)
+
+    async def flush_notifications(self, conn: asyncpg.connection.Connection, *,
+                                  mode: NotifyMode | None = None,
+                                  debounce_ms: float | None = None) -> None:
+        """Notify every queue that got a message in the transaction just committed on `conn`.
+
+        Call it after committing a transaction in which you passed conn= to send/publish/defer/schedule:
+
+            async with conn.transaction():
+                await bus.send("q", "t", payload, conn=conn)
+            await bus.flush_notifications(conn)
+
+        `mode` and `debounce_ms` override the bus's notify_mode and notify_debounce_ms for this call.
+        """
+        if conn.is_in_transaction():
+            raise RuntimeError('flush_notifications() must be called after the transaction has committed')
+        queues = self._pending.pop(_raw_connection(conn), None)
+        mode = mode or self.notify_mode
+        if not queues or mode == "off":
+            return
+        if mode == "debounced":
+            queues = self._debounce(queues, self.notify_debounce_ms if debounce_ms is None else debounce_ms)
+            if not queues:
+                return
+        await self._notify_now(conn, queues)
+
+    @staticmethod
+    async def _notify_now(conn: asyncpg.connection.Connection, queues) -> None:
+        # One statement, so one implicit transaction that only notifies: it has no data to flush, and with
+        # synchronous_commit off it does not even wait for its commit record, so the NOTIFY lock is held
+        # for microseconds. The payload is empty: hosts never read it.
+        await conn.execute(
+            "SELECT set_config('synchronous_commit', 'off', true), pg_notify(q, '') FROM unnest($1::text[]) q",
+            sorted(queues))
+        logger.debug('Notified %s', ', '.join(sorted(queues)))
+
+    def _debounce(self, queues: set[str], window_ms: float) -> list[str]:
+        """The queues to notify now; the others get one trailing notification at the end of their window."""
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        window = window_ms / 1000
+        due_now = []
+        for queue in queues:
+            if queue in self._trailing:
+                continue  # already announced at the end of the current window
+            last = self._last_notified.get(queue)
+            if last is None or now - last >= window:
+                due_now.append(queue)
+                self._last_notified[queue] = now
+            else:
+                self._trailing[queue] = last + window
+        if self._trailing and (self._trailing_task is None or self._trailing_task.done()):
+            self._trailing_task = loop.create_task(self._send_trailing(), name='pgbus.bus.debounce')
+        return due_now
+
+    async def _send_trailing(self) -> None:
+        loop = asyncio.get_running_loop()
+        while self._trailing:
+            await asyncio.sleep(max(0.0, min(self._trailing.values()) - loop.time()))
+            now = loop.time()
+            due = [q for q, when in self._trailing.items() if when <= now]
+            for queue in due:
+                del self._trailing[queue]
+                self._last_notified[queue] = now
+            if not due:
+                continue
+            try:
+                async with self.connection() as conn:
+                    await self._notify_now(conn, due)
+            except Exception:
+                # Hosts poll, so a lost notification costs latency only.
+                logger.warning('Could not send debounced notifications for %s', due, exc_info=True)
+
+    # ----------------------------------------------------------------------------------------------------------
+    # Producing
+
     async def publish(self,
                       topic_name: str,
                       payload: str,
@@ -143,7 +291,7 @@ class Bus:
                 logger.debug('There are no registered queues for topic %s', topic_name)
                 return 0
             sent = 0
-            async with conn.transaction():
+            async with self._transaction(conn):
                 for row in rows:
                     sent += await self.send(queue_name=row['queue_name'], message_type=row['message_type'],
                                             payload=payload, priority=priority, correlation_key=correlation_key,
@@ -170,6 +318,8 @@ class Bus:
             logger.debug('An identical message is already queued for %s@%s', message.message_type,
                          message.queue_name)
             return False
+        if at is None and delay_seconds <= 0 or at is not None and at <= datetime.datetime.now(datetime.timezone.utc):
+            self._touch(conn, message.queue_name)  # due now: wake the hosts once this commits
         logger.debug('Message %s has been pushed to %s@%s', message.key, message.message_type, message.queue_name)
         return True
 
@@ -200,10 +350,8 @@ class Bus:
                 logger.warning('%s@%s is not active; the message waits until it is', message_type, queue_name)
             message = Message(key=uuid6.uuid7(), queue_name=queue_name, message_type=message_type,
                               payload=payload, priority=priority, correlation_key=correlation_key)
-            async with conn.transaction():
+            async with self._transaction(conn):
                 inserted = await self._insert_message(message, reg, conn)
-                if inserted:
-                    await conn.execute("SELECT pg_notify($1, '')", queue_name)
         if not inserted and raise_on_duplicate:
             raise DuplicateMessage(queue_name, message_type)
         return inserted
@@ -240,7 +388,8 @@ class Bus:
         async with self._use(conn) as conn:
             reg = await self._get_registration(message.queue_name, message.message_type, conn)
             message_copy = message.model_copy(update={'key': uuid6.uuid7()})
-            inserted = await self._insert_message(message_copy, reg, conn, delay_seconds=delay_seconds, at=at)
+            async with self._transaction(conn):
+                inserted = await self._insert_message(message_copy, reg, conn, delay_seconds=delay_seconds, at=at)
         if inserted:
             logger.debug('Message %s (%s@%s) is due %s', message_copy.key, message.message_type,
                          message.queue_name, at or f'in {delay_seconds} s')
@@ -265,7 +414,7 @@ class Bus:
         if key_list is None and queue_name is None and not all:
             raise ValueError('Pass keys=, queue_name= or all=True to choose the dead letters to requeue')
         async with self._use(conn) as conn:
-            async with conn.transaction():
+            async with self._transaction(conn):
                 rows = await conn.fetch(
                     """WITH chosen AS (
                            SELECT d.*
@@ -294,8 +443,8 @@ class Bus:
                        WHERE d.key = moved.key
                        RETURNING moved.queue_name""",
                     key_list, queue_name, message_type, limit)
-                for queue in sorted({r['queue_name'] for r in rows}):
-                    await conn.execute("SELECT pg_notify($1, '')", queue)
+                for row in rows:
+                    self._touch(conn, row['queue_name'])
         logger.debug('Requeued %d dead letter(s)', len(rows))
         return len(rows)
 

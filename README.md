@@ -133,6 +133,11 @@ Workers are started on demand: a notification or poll starts one worker, and a w
 
 Every pool acquire is bounded: `Bus(..., acquire_timeout=30)` / `Bus.from_connection_string(..., acquire_timeout=30)` for the bus and `HostSettings.pool_acquire_timeout_seconds` for the host. When no connection becomes free in time, `PoolAcquireTimeout` is raised instead of waiting forever.
 
+## Notifications
+Hosts are woken by one `NOTIFY` per queue with an empty payload, sent after the inserting transaction commits, in a separate tiny transaction with `synchronous_commit` off. When you pass your own connection inside your own transaction (`conn=`), PgBus cannot see your `COMMIT`; call `await bus.flush_notifications(conn)` after it. Forgetting it only costs latency, because hosts poll.
+
+`Bus(..., notify_mode=...)` chooses how: `"after_commit"` (default), `"debounced"` (at most one notification per queue every `notify_debounce_ms`, default 50, plus a trailing one), or `"off"` (no notifications; hosts find messages by polling, within `poll_interval_seconds`). `HostSettings.notify_mode` and `notify_debounce_ms` do the same for messages handlers send in their transaction.
+
 ## Settings
 `HostSettings` (can be passed to `Host`):
 - `max_attempts` (default 4), `backoff_base_seconds` (default 2), `backoff_factor` (default 2), `max_backoff_seconds` (default 300): the default retry policy. A message is attempted at most `max_attempts` times; after failed attempt *n* it is rescheduled `min(backoff_base_seconds * backoff_factor ** (n - 1), max_backoff_seconds)` seconds later, without holding a lock or a transaction in between. A registration can override any of them with `retry_policy=RetryPolicy(...)`.

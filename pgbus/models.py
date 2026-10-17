@@ -4,6 +4,8 @@ from __future__ import annotations
 import datetime
 import uuid
 
+from typing import Literal
+
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from typing_extensions import Annotated
@@ -72,6 +74,10 @@ class HostSettings(BaseSettings):
     handler_timeout_seconds: float | None = Field(default=None, gt=0)
     # Seconds the host waits for a free pool connection before raising PoolAcquireTimeout; None waits forever.
     pool_acquire_timeout_seconds: float | None = Field(default=30, gt=0)
+    # How the host announces messages that handlers send in their transaction (context.send/publish/defer):
+    # "after_commit", "debounced" or "off", as Bus(notify_mode=...). None uses the bus's mode.
+    notify_mode: Literal["after_commit", "debounced", "off"] | None = None
+    notify_debounce_ms: float | None = Field(default=None, ge=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_",
