@@ -77,6 +77,9 @@ class HostSettings(BaseSettings):
     # How the host announces messages that handlers send in their transaction (context.send/publish/defer):
     # "after_commit", "debounced" or "off", as Bus(notify_mode=...). None uses the bus's mode.
     notify_mode: Literal["after_commit", "debounced", "off"] | None = None
+    # How long the host trusts its copy of its registrations' flags (is_active, keep_log, retry policy) when no
+    # pgbus_registration_changed notification arrives.
+    registration_ttl_seconds: float = Field(default=60, ge=0)
     notify_debounce_ms: float | None = Field(default=None, ge=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.

@@ -11,6 +11,7 @@ import inspect
 import sys
 from typing import Awaitable, Callable, Iterator, Literal
 
+from pgbus.bus import REGISTRATION_CHANNEL
 from pgbus.context import HandlerContext
 from pgbus.models import HostSettings, Message, Registration
 
@@ -130,6 +131,8 @@ class Registry:
         """
         if not queue_name or len(queue_name) > 60:
             raise ValueError('queue_name must be 1 to 60 characters long')
+        if queue_name == REGISTRATION_CHANNEL:
+            raise ValueError(f'{REGISTRATION_CHANNEL} is reserved for registration change notifications')
         if not message_type or len(message_type) > 128:
             raise ValueError('message_type must be 1 to 128 characters long')
         if topic_name is not None and len(topic_name) > 60:

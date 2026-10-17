@@ -3,9 +3,11 @@ import asyncio
 import contextlib
 import logging
 
+import asyncpg
+
 from pgbus import HostSettings, Message
 from tests import handlers
-from tests.conftest import count, listener_pid, register, registration, running_host, wait_until
+from tests.conftest import POSTGRES_URL, count, listener_pid, register, registration, running_host, wait_until
 
 
 def lines(path):
@@ -317,7 +319,12 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
             if handlers.CALLS[queue] == ["first"] and not raced:
                 raced = True
                 # The worker has passed its wake check and is returning its connection, permit still held.
-                await bus.send(queue, "msg", payload="second", conn=db)
+                # On a connection of its own: `db` is busy in the test's wait_until meanwhile.
+                side = await asyncpg.connect(POSTGRES_URL)
+                try:
+                    await bus.send(queue, "msg", payload="second", conn=side)
+                finally:
+                    await side.close()
                 await asyncio.sleep(1)
 
     bus.connection = connection_that_pauses_on_exit

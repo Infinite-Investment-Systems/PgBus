@@ -12,10 +12,10 @@ from typing import Any
 import asyncpg
 
 import pgbus.listener as pgbus_listener
-from pgbus.bus import Bus
+from pgbus.bus import REGISTRATION_CHANNEL, Bus
 from pgbus.context import HandlerContext
 from pgbus.exceptions import HandlerTimeout, NoRetry
-from pgbus.models import HostSettings, Message
+from pgbus.models import HostSettings, Message, Registration
 from pgbus.process_pool import SubProcessRunner
 from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
 
@@ -87,6 +87,11 @@ class Host:
         self._poll_delay: dict[str, float] = {}
         self._poll_reset: dict[str, asyncio.Event] = {}
         self._poll_tasks: list[asyncio.Task] = []
+        # The database's view of this host's registrations (is_active, keep_log, retry columns), reloaded when
+        # pgbus_registration_changed is notified and at least every registration_ttl_seconds.
+        self._flags: dict[tuple[str, str], Registration] = {}
+        self._flags_loaded_at: float | None = None
+        self._queues: list[str] = []
         self._listener_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
@@ -191,9 +196,14 @@ class Host:
         start_task.result()
 
     async def sync_registrations(self) -> None:
-        """Upsert the routing metadata of every registered handler into pgbus.registration."""
+        """Upsert the routing metadata of every registered handler into pgbus.registration.
+
+        is_active is left as it is, so a registration paused with Bus.set_registration_active() stays paused
+        across restarts. The change is announced on pgbus_registration_changed.
+        """
         async with self._pool_connection() as conn:
-            async with conn.transaction():
+            async with self._bus._transaction(conn):
+                self._bus.registrations_changed(conn)
                 for entry in self.registry:
                     r = entry.registration
                     await conn.execute(
@@ -210,7 +220,6 @@ class Host:
                         r.queue_name, r.message_type, r.topic_name, r.description, r.run_as_subprocess,
                         r.prevent_duplication, r.keep_log, r.max_attempts, r.backoff_base_seconds,
                         r.backoff_factor, r.max_backoff_seconds)
-        self._bus.registration_map.clear()
         self._logger.debug('Synchronised %d registrations', len(self.registry))
 
     async def _select_queues(self, queue_list: list[str]) -> list[str]:
@@ -274,12 +283,16 @@ class Host:
         self._wake_pending = {q: False for q in queue_list}
         self._poll_delay = {q: _MIN_POLL_SECONDS for q in queue_list}
         self._poll_reset = {q: asyncio.Event() for q in queue_list}
+        self._queues = list(queue_list)
+        async with self._pool_connection() as conn:
+            await self._load_flags(conn)
 
         listener = pgbus_listener.NotificationListener(self.connect_func(queue_list))
         listening = asyncio.Event()
         self._listener_task = listener_task = asyncio.create_task(
             listener.run(
-                {q: self._create_notification_handler(q) for q in queue_list},
+                {**{q: self._create_notification_handler(q) for q in queue_list},
+                 REGISTRATION_CHANNEL: self._on_registration_changed},
                 policy=pgbus_listener.ListenPolicy.LAST,
                 notification_timeout=pgbus_listener.NO_TIMEOUT,  # polling is ours, see _poll_loop
                 max_concurrency_per_channel=workers_per_queue,
@@ -379,6 +392,39 @@ class Host:
             self._poll_delay[queue_name] = _MIN_POLL_SECONDS
             self._poll_reset[queue_name].set()
 
+    async def _on_registration_changed(self, _: pgbus_listener.NotificationOrTimeout) -> None:
+        """A registration changed somewhere: reload our flags before the next pull, and look at every queue,
+        since a resumed registration may have messages waiting."""
+        self._logger.debug('Registrations changed; reloading flags')
+        self._flags_loaded_at = None
+        self._bus.invalidate_registrations()
+        for queue_name in self._queues:
+            await self._wake(queue_name)
+
+    async def _load_flags(self, conn: asyncpg.connection.Connection) -> None:
+        loaded_at = asyncio.get_running_loop().time()
+        rows = await conn.fetch("SELECT * FROM pgbus.registration WHERE queue_name = ANY($1::text[])", self._queues)
+        self._flags = {(r['queue_name'], r['message_type']): Registration(**r) for r in rows}
+        self._flags_loaded_at = loaded_at
+
+    async def _refresh_flags_if_stale(self, conn: asyncpg.connection.Connection) -> None:
+        loaded_at = self._flags_loaded_at
+        if loaded_at is None or (asyncio.get_running_loop().time() - loaded_at
+                                 > self._setting.registration_ttl_seconds):
+            await self._load_flags(conn)
+
+    def _paused_types(self, queue_name: str) -> list[str]:
+        return [t for (q, t), r in self._flags.items() if q == queue_name and not r.is_active]
+
+    def _registration_for(self, entry: HandlerRegistration) -> Registration:
+        """The database row when known (an operator may have changed it), else the code-side registration."""
+        return self._flags.get((entry.queue_name, entry.message_type), entry.registration)
+
+    def _policy_for(self, entry: HandlerRegistration) -> RetryPolicy:
+        r = self._registration_for(entry)
+        return RetryPolicy(r.max_attempts, r.backoff_base_seconds, r.backoff_factor,
+                           r.max_backoff_seconds).resolve(self._setting)
+
     async def _wake(self, queue_name: str) -> None:
         self._wake_pending[queue_name] = True
         await self._start_worker_if_available(queue_name)
@@ -440,6 +486,7 @@ class Host:
                     # Any notification from here on is either visible to the pull below or seen in the check
                     # after it.
                     self._wake_pending[queue_name] = False
+                    await self._refresh_flags_if_stale(conn)
                     found = await self._process_next(queue_name, conn)
                     if not found and not self._wake_pending.get(queue_name, False):
                         exited_normally = True
@@ -491,7 +538,7 @@ class Host:
                 f'This host has no handler for {message.message_type}@{message.queue_name}'))
             await self._move_to_dead_letter(message, error, conn)
             return True
-        policy = entry.retry_policy.resolve(self._setting)
+        policy = self._policy_for(entry)
         if entry.execution_mode == 'leased':
             if message.attempts >= policy.max_attempts:
                 # Every attempt so far ended with an expired lease: the handler (or its host) never
@@ -670,20 +717,19 @@ class Host:
                              conn: asyncpg.connection.Connection) -> Message | None:
         # No UPDATE: the row lock alone claims the message, and the dequeue time is the statement time. A row
         # whose lease has expired is available again: that is the visibility timeout of leased mode.
+        # Paused (is_active = false) types come from the host's flags, so the pull needs no join.
         row = await conn.fetchrow(
             """SELECT m.key, m.queue_name, m.message_type, m.payload, m.priority, m.correlation_key,
                       m.enqueued_at, m.scheduled_at, m.attempts, STATEMENT_TIMESTAMP() AS dequeued_at
                FROM pgbus.message m
-               INNER JOIN pgbus.registration r
-                       ON r.queue_name = m.queue_name AND r.message_type = m.message_type
                WHERE m.queue_name = $1
-                 AND r.is_active
                  AND m.scheduled_at <= STATEMENT_TIMESTAMP()
                  AND (m.locked_until IS NULL OR m.locked_until <= STATEMENT_TIMESTAMP())
+                 AND m.message_type <> ALL($2::text[])
                ORDER BY m.priority DESC, m.key
-               FOR UPDATE OF m SKIP LOCKED
+               FOR UPDATE SKIP LOCKED
                LIMIT 1""",
-            queue_name)
+            queue_name, self._paused_types(queue_name))
         if not row:
             self._logger.debug('No messages were found in %s', queue_name)
             return None
@@ -695,7 +741,7 @@ class Host:
                                   conn: asyncpg.connection.Connection,
                                   error_message: str | None = None):
         entry = self.registry.get(message.queue_name, message.message_type)
-        if entry is None or not entry.registration.keep_log:
+        if entry is None or not self._registration_for(entry).keep_log:
             return
         await conn.execute(
             """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, priority, correlation_key,

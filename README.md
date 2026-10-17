@@ -133,6 +133,9 @@ Workers are started on demand: a notification or poll starts one worker, and a w
 
 Every pool acquire is bounded: `Bus(..., acquire_timeout=30)` / `Bus.from_connection_string(..., acquire_timeout=30)` for the bus and `HostSettings.pool_acquire_timeout_seconds` for the host. When no connection becomes free in time, `PoolAcquireTimeout` is raised instead of waiting forever.
 
+## Registration changes
+Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60) and, when created with `Bus.from_connection_string()`, also LISTEN on `pgbus_registration_changed` on a dedicated connection, so a change is seen at once. `host.sync_registrations()` (run by `start()`), `bus.set_registration_active(queue, type, active)` and `bus.unregister(queue, type)` announce their changes on that channel after they commit. Hosts reload `is_active`, `keep_log` and the retry columns when notified (and at least every `HostSettings.registration_ttl_seconds`). A paused registration (`is_active = false`) still accepts messages; hosts leave them queued until it is resumed. No queue may be named `pgbus_registration_changed`.
+
 ## Notifications
 Hosts are woken by one `NOTIFY` per queue with an empty payload, sent after the inserting transaction commits, in a separate tiny transaction with `synchronous_commit` off. When you pass your own connection inside your own transaction (`conn=`), PgBus cannot see your `COMMIT`; call `await bus.flush_notifications(conn)` after it. Forgetting it only costs latency, because hosts poll.
 

@@ -22,7 +22,7 @@ async def test_context_send_needs_no_second_pool_connection(db, prefix, settings
             try:
                 await bus.send(sink, "msg", payload="4", conn=held)  # keeps the sink worker busy for 4 s
                 assert await wait_until(lambda: _started(sink))
-                bus.registration_map.clear()  # the handler's lookup must also stay on its own connection
+                bus.invalidate_registrations()  # the handler's lookup must also stay on its own connection
                 await bus.send(forwarder, "msg", payload=sink, conn=held)
                 # Well inside the 2 s acquire timeout: a handler waiting for a second connection could not finish.
                 assert await wait_until(lambda: count(db, "message_log", forwarder), timeout=1.5, interval=0.05)
@@ -54,7 +54,7 @@ async def test_exhausted_pool_raises_instead_of_hanging(db, prefix):
     bus = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=1, acquire_timeout=0.5)
     try:
         await register(bus, registration(queue, "ok_handler"))
-        await bus.build_registration_map()
+        await bus.load_registrations()
         held = await bus.pool.acquire()
         try:
             with pytest.raises(PoolAcquireTimeout, match="max_size=1"):

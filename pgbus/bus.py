@@ -15,12 +15,17 @@ import uuid6
 
 from pgbus import schema
 from pgbus.exceptions import DuplicateMessage, PoolAcquireTimeout, RegistrationNotFound
+from pgbus.listener import ListenPolicy, NotificationListener, NotificationOrTimeout
 from pgbus.models import Message, Registration
 
 _DEFAULT = object()
 
 NotifyMode = Literal["after_commit", "debounced", "off"]
 NOTIFY_MODES = ("after_commit", "debounced", "off")
+
+# Registration changes (register, unregister, activate) are announced on this channel after they commit, so
+# producers drop their registration cache and hosts reload their flags. No queue may have this name.
+REGISTRATION_CHANNEL = "pgbus_registration_changed"
 
 logger = logging.getLogger(__name__)
 
@@ -51,7 +56,8 @@ class Bus:
     """
 
     def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30, *,
-                 notify_mode: NotifyMode = "after_commit", notify_debounce_ms: float = 50):
+                 notify_mode: NotifyMode = "after_commit", notify_debounce_ms: float = 50,
+                 registration_ttl_seconds: float = 60, dsn: str | None = None):
         """
         Args:
             pg_pool: The asyncpg pool used whenever a call is made without conn=.
@@ -62,6 +68,11 @@ class Bus:
                          one so the last message of a burst is announced. "off": never notify; hosts find
                          messages by polling.
             notify_debounce_ms: The window of "debounced" mode.
+            registration_ttl_seconds: How long the registration cache is trusted before it is reloaded.
+            dsn: When given, the bus also LISTENs on pgbus_registration_changed (on its own connection, opened
+                 on the first registration lookup) and drops its cache as soon as a registration changes.
+                 Without it, changes are seen within registration_ttl_seconds. from_connection_string()
+                 passes its connection string.
         """
         if notify_mode not in NOTIFY_MODES:
             raise ValueError(f'notify_mode must be one of {NOTIFY_MODES}, not {notify_mode!r}')
@@ -71,7 +82,13 @@ class Bus:
         self.acquire_timeout = acquire_timeout
         self.notify_mode: NotifyMode = notify_mode
         self.notify_debounce_ms = notify_debounce_ms
-        self.registration_map: dict[str, Registration] = dict()
+        if registration_ttl_seconds < 0:
+            raise ValueError('registration_ttl_seconds must not be negative')
+        self.registration_ttl_seconds = registration_ttl_seconds
+        self._dsn = dsn
+        self._registrations: dict[tuple[str, str], Registration] = {}
+        self._registrations_loaded_at: float | None = None
+        self._watch_task: asyncio.Task | None = None
         self._schema_checked = False
         # Queues touched by sends inside a transaction PgBus does not own, per connection.
         self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = \
@@ -90,7 +107,9 @@ class Bus:
                                      acquire_timeout: float | None = 30,
                                      check_schema: bool = True,
                                      notify_mode: NotifyMode = "after_commit",
-                                     notify_debounce_ms: float = 50) -> Bus:
+                                     notify_debounce_ms: float = 50,
+                                     registration_ttl_seconds: float = 60,
+                                     watch_registrations: bool = True) -> Bus:
         """Create a Bus with its own pool.
 
         Args:
@@ -101,7 +120,9 @@ class Bus:
             acquire_timeout: Seconds to wait for a free pool connection; None waits forever.
             check_schema: Raise SchemaVersionMismatch right away when the database schema is not the version
                           this release needs (otherwise the first registration lookup checks it).
-            notify_mode, notify_debounce_ms: See Bus().
+            notify_mode, notify_debounce_ms, registration_ttl_seconds: See Bus().
+            watch_registrations: LISTEN for registration changes on a dedicated connection to the same
+                                 database (it must not go through PgBouncer's transaction mode).
         """
         pool = await asyncpg.create_pool(connection_string,
                                          statement_cache_size=0,
@@ -109,7 +130,8 @@ class Bus:
                                          min_size=min_pool_size,
                                          max_size=max_pool_size)
         bus = cls(pg_pool=pool, acquire_timeout=acquire_timeout, notify_mode=notify_mode,
-                  notify_debounce_ms=notify_debounce_ms)
+                  notify_debounce_ms=notify_debounce_ms, registration_ttl_seconds=registration_ttl_seconds,
+                  dsn=connection_string if watch_registrations else None)
         if check_schema:
             try:
                 await bus.check_schema()
@@ -119,7 +141,11 @@ class Bus:
         return bus
 
     async def close(self) -> None:
-        """Send any trailing debounced notifications, then close the pool."""
+        """Stop watching registrations, send any trailing debounced notifications, then close the pool."""
+        watch = self._watch_task
+        if watch is not None and not watch.done():
+            watch.cancel()
+            await asyncio.wait({watch})
         task = self._trailing_task
         if task is not None and not task.done():
             task.cancel()
@@ -214,7 +240,13 @@ class Bus:
         if conn.is_in_transaction():
             raise RuntimeError('flush_notifications() must be called after the transaction has committed')
         queues = self._pending.pop(_raw_connection(conn), None)
+        if not queues:
+            return
         mode = mode or self.notify_mode
+        if REGISTRATION_CHANNEL in queues:
+            # Rare, and the cache depends on it: always sent at once, whatever the mode.
+            queues.discard(REGISTRATION_CHANNEL)
+            await self._notify_now(conn, [REGISTRATION_CHANNEL])
         if not queues or mode == "off":
             return
         if mode == "debounced":
@@ -285,15 +317,14 @@ class Bus:
         has the payload queued does not count). Without subscribers nothing is sent.
         """
         async with self._use(conn) as conn:
-            rows = await conn.fetch(
-                "SELECT queue_name, message_type FROM pgbus.registration WHERE topic_name=$1", topic_name)
-            if not rows:
+            subscribers = await self._subscribers(topic_name, conn)
+            if not subscribers:
                 logger.debug('There are no registered queues for topic %s', topic_name)
                 return 0
             sent = 0
             async with self._transaction(conn):
-                for row in rows:
-                    sent += await self.send(queue_name=row['queue_name'], message_type=row['message_type'],
+                for reg in subscribers:
+                    sent += await self.send(queue_name=reg.queue_name, message_type=reg.message_type,
                                             payload=payload, priority=priority, correlation_key=correlation_key,
                                             conn=conn)
             return sent
@@ -325,13 +356,100 @@ class Bus:
 
     async def _get_registration(self, queue_name: str, message_type: str,
                                 conn: asyncpg.connection.Connection | None = None) -> Registration:
-        map_key = self.get_registration_map_key(queue_name, message_type)
-        if map_key not in self.registration_map:
-            # If the new queue has been registered on a different endpoint, we will requery to catch up.
-            await self.build_registration_map(conn)
-            if map_key not in self.registration_map:
-                raise RegistrationNotFound(queue_name, message_type)
-        return self.registration_map[map_key]
+        key = (queue_name, message_type)
+        fresh = await self._ensure_registrations(conn)
+        if key not in self._registrations and not fresh:
+            # Registered elsewhere since the cache was loaded: catch up once before giving up.
+            await self.load_registrations(conn)
+        if key not in self._registrations:
+            raise RegistrationNotFound(queue_name, message_type)
+        return self._registrations[key]
+
+    async def _subscribers(self, topic_name: str, conn: asyncpg.connection.Connection) -> list[Registration]:
+        fresh = await self._ensure_registrations(conn)
+        found = [r for r in self._registrations.values() if r.topic_name == topic_name]
+        if not found and not fresh:
+            await self.load_registrations(conn)
+            found = [r for r in self._registrations.values() if r.topic_name == topic_name]
+        return sorted(found, key=lambda r: (r.queue_name, r.message_type))
+
+    async def _ensure_registrations(self, conn: asyncpg.connection.Connection | None) -> bool:
+        """Reload the cache when it is empty or older than the TTL; True when it was (re)loaded just now."""
+        loaded_at = self._registrations_loaded_at
+        if loaded_at is not None and asyncio.get_running_loop().time() - loaded_at <= self.registration_ttl_seconds:
+            return False
+        await self.load_registrations(conn)
+        return True
+
+    def invalidate_registrations(self) -> None:
+        """Drop the registration cache; the next lookup reloads it."""
+        self._registrations_loaded_at = None
+
+    async def load_registrations(self, conn: asyncpg.connection.Connection | None = None) -> None:
+        """Reload the registration cache, on `conn` when given, otherwise on a pool connection."""
+        self._start_watching()
+        loaded_at = asyncio.get_running_loop().time()
+        async with self._use(conn) as conn:
+            if not self._schema_checked:
+                await self.check_schema(conn)
+            rows = await conn.fetch("SELECT * FROM pgbus.registration")
+        self._registrations = {(r['queue_name'], r['message_type']): Registration(**r) for r in rows}
+        self._registrations_loaded_at = loaded_at
+        logger.debug('Loaded %d registrations', len(rows))
+
+    def _start_watching(self) -> None:
+        if self._dsn is None or (self._watch_task is not None and not self._watch_task.done()):
+            return
+        dsn = self._dsn
+
+        async def connect() -> asyncpg.Connection:
+            return await asyncpg.connect(dsn, statement_cache_size=0, timeout=5, command_timeout=10,
+                                         server_settings={'application_name': 'pgbus-registration-watch'})
+
+        async def on_change(_: NotificationOrTimeout) -> None:
+            logger.debug('Registrations changed; dropping the cache')
+            self.invalidate_registrations()
+
+        self._watch_task = asyncio.get_running_loop().create_task(
+            NotificationListener(connect).run({REGISTRATION_CHANNEL: on_change}, policy=ListenPolicy.LAST,
+                                              notification_timeout=-1, keepalive_interval=30),
+            name='pgbus.bus.registration-watch')
+
+    async def set_registration_active(self, queue_name: str, message_type: str, active: bool,
+                                      conn: asyncpg.connection.Connection | None = None) -> bool:
+        """Pause (False) or resume (True) a registration; False when it does not exist.
+
+        A paused registration still accepts messages; hosts stop pulling them until it is resumed.
+        """
+        async with self._use(conn) as conn:
+            async with self._transaction(conn):
+                found = await conn.fetchval(
+                    """UPDATE pgbus.registration SET is_active = $3, updated_at = STATEMENT_TIMESTAMP()
+                       WHERE queue_name = $1 AND message_type = $2 RETURNING TRUE""",
+                    queue_name, message_type, active)
+                if found:
+                    self.registrations_changed(conn)
+        return bool(found)
+
+    async def unregister(self, queue_name: str, message_type: str,
+                         conn: asyncpg.connection.Connection | None = None) -> bool:
+        """Delete a registration, so producers can no longer send that type to that queue; False when absent.
+
+        Messages already queued stay and are still handled by hosts that have the handler.
+        """
+        async with self._use(conn) as conn:
+            async with self._transaction(conn):
+                found = await conn.fetchval(
+                    "DELETE FROM pgbus.registration WHERE queue_name = $1 AND message_type = $2 RETURNING TRUE",
+                    queue_name, message_type)
+                if found:
+                    self.registrations_changed(conn)
+        return bool(found)
+
+    def registrations_changed(self, conn: asyncpg.connection.Connection) -> None:
+        """Announce, once the transaction on `conn` commits, that pgbus.registration changed."""
+        self.invalidate_registrations()
+        self._pending.setdefault(_raw_connection(conn), set()).add(REGISTRATION_CHANNEL)
 
     async def send(self, queue_name: str, message_type: str, payload: str, priority: int = 0,
                    correlation_key: str | None = None,
@@ -448,17 +566,3 @@ class Bus:
         logger.debug('Requeued %d dead letter(s)', len(rows))
         return len(rows)
 
-    @staticmethod
-    def get_registration_map_key(queue_name, message_type):
-        return f'{message_type}@{queue_name}'
-
-    async def build_registration_map(self, conn: asyncpg.connection.Connection | None = None):
-        """Reload the registration cache, on `conn` when given, otherwise on a pool connection."""
-        async with self._use(conn) as conn:
-            if not self._schema_checked:
-                await self.check_schema(conn)
-            rows = await conn.fetch("SELECT * FROM pgbus.registration")
-        for row in rows:
-            reg = Registration(**row)
-            self.registration_map[self.get_registration_map_key(reg.queue_name, reg.message_type)] = reg
-        logger.debug('Loaded %d registrations', len(rows))
