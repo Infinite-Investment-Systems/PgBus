@@ -1,4 +1,5 @@
 """Phase 3: structured logging. Records emitted while a message is handled carry its context as attributes."""
+
 import logging
 
 import pgbus.logging as log_context
@@ -42,7 +43,9 @@ async def test_host_records_carry_the_message_context(bus, db, prefix, settings,
     assert all(r.levelno == logging.DEBUG and r.message_key == key for r in retries)
 
     # Lifecycle records are outside any message, with the fields present but None.
-    (started,) = [r for r in caplog.records if r.getMessage().startswith("Starting the host") and queue in r.getMessage()]
+    (started,) = [
+        r for r in caplog.records if r.getMessage().startswith("Starting the host") and queue in r.getMessage()
+    ]
     assert _context(started) == (None,) * len(FIELDS)
 
 
@@ -60,10 +63,15 @@ async def test_handler_log_lines_get_the_context_through_a_handler_filter(bus, d
         handlers.handler_logger.removeHandler(collect)
 
     (record,) = [r for r in collect.records if r.getMessage() == "handling in-process"]
-    assert (record.queue_name, record.message_type, record.correlation_key, record.attempt) == \
-        (queue, "msg", "corr-8", 1)
-    assert record.message_key == str(await db.fetchval("SELECT key FROM pgbus.message_log WHERE queue_name = $1",
-                                                       queue))
+    assert (record.queue_name, record.message_type, record.correlation_key, record.attempt) == (
+        queue,
+        "msg",
+        "corr-8",
+        1,
+    )
+    assert record.message_key == str(
+        await db.fetchval("SELECT key FROM pgbus.message_log WHERE queue_name = $1", queue)
+    )
     formatted = logging.Formatter("[%(queue_name)s #%(attempt)s] %(message)s").format(record)
     assert formatted == f"[{queue} #1] handling in-process"
 
@@ -78,8 +86,12 @@ async def test_sub_process_records_carry_the_context(bus, db, prefix, settings, 
         assert await wait_until(lambda: count(db, "message_log", queue), timeout=60)
 
     (record,) = [r for r in caplog.records if r.getMessage() == "handling in a sub-process"]
-    assert (record.queue_name, record.message_type, record.correlation_key, record.attempt) == \
-        (queue, "msg", "corr-9", 1)
+    assert (record.queue_name, record.message_type, record.correlation_key, record.attempt) == (
+        queue,
+        "msg",
+        "corr-9",
+        1,
+    )
 
 
 async def test_info_is_quiet_and_payloads_are_never_logged(bus, db, prefix, settings, caplog):
@@ -112,8 +124,9 @@ def test_filter_defaults_and_keeps_extra():
     assert log_context.install_context_filter(logger) is first and len(logger.filters) == 1
     try:
         logger.warning("outside")
-        token = log_context.bind_message(handlers.Message(key=None, queue_name="q", message_type="t", payload="p",
-                                                          correlation_key="c", attempts=2))
+        token = log_context.bind_message(
+            handlers.Message(key=None, queue_name="q", message_type="t", payload="p", correlation_key="c", attempts=2)
+        )
         try:
             logger.warning("inside")
             logger.warning("explicit", extra={"queue_name": "other"})
@@ -129,8 +142,9 @@ def test_filter_defaults_and_keeps_extra():
 
 
 def test_error_summary():
-    traceback_text = ("Traceback (most recent call last):\n  File \"x.py\", line 1, in f\n    raise ValueError('a')\n"
-                      "ValueError: a\n")
+    traceback_text = (
+        "Traceback (most recent call last):\n  File \"x.py\", line 1, in f\n    raise ValueError('a')\nValueError: a\n"
+    )
     assert error_summary(traceback_text) == "ValueError: a"
     assert error_summary("The lease expired 3 time(s)\nmore") == "The lease expired 3 time(s)"
     assert error_summary(None) == "" and error_summary("") == ""

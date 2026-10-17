@@ -16,6 +16,7 @@ The host installs the filter on its own logger and on the pgbus.bus and pgbus.pr
 on a logger only sees records logged on that very logger, so to give the same fields to your handlers' own log
 lines (and to every other record), install it on your logging *handler* instead, as above.
 """
+
 from __future__ import annotations
 
 import contextvars
@@ -58,13 +59,15 @@ def install_context_filter(target: logging.Logger | logging.Handler | str | None
 
 def bind_message(message: Any) -> contextvars.Token:
     """Make `message` (a pgbus.Message) the current context; undo with unbind(token)."""
-    return _context.set({
-        "message_key": str(message.key) if message.key is not None else None,
-        "queue_name": message.queue_name,
-        "message_type": message.message_type,
-        "correlation_key": message.correlation_key,
-        "attempt": message.attempts,
-    })
+    return _context.set(
+        {
+            "message_key": str(message.key) if message.key is not None else None,
+            "queue_name": message.queue_name,
+            "message_type": message.message_type,
+            "correlation_key": message.correlation_key,
+            "attempt": message.attempts,
+        }
+    )
 
 
 def unbind(token: contextvars.Token) -> None:

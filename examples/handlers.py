@@ -1,4 +1,5 @@
 """Example handlers, registered in examples/consumer.py."""
+
 import asyncio
 import logging
 
@@ -12,7 +13,7 @@ async def print_handler(context: HandlerContext, message: Message) -> None:
 
 
 async def sleep_handler(context: HandlerContext, message: Message) -> None:
-    logger.info('Sleeping %s seconds on %s', message.payload, message.queue_name)
+    logger.info("Sleeping %s seconds on %s", message.payload, message.queue_name)
     await asyncio.sleep(float(message.payload))
 
 

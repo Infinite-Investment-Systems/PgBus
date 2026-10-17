@@ -1,4 +1,5 @@
 """Section 7.1: NOTIFY after commit, in its own transaction, with an empty payload; notify_mode."""
+
 import asyncio
 import contextlib
 import time

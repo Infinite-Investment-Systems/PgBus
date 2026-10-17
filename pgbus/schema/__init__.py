@@ -5,6 +5,7 @@
 
 or from a shell: `python -m pgbus.schema {ensure,migrate,version} DSN`.
 """
+
 from __future__ import annotations
 
 import importlib.resources
@@ -46,14 +47,20 @@ async def check(conn: asyncpg.Connection) -> None:
 
 def _mismatch_message(version: int | None) -> str:
     if version is None:
-        return ('The database has no pgbus schema. Create it with `await pgbus.schema.ensure(conn)` or '
-                '`python -m pgbus.schema ensure DSN`.')
+        return (
+            "The database has no pgbus schema. Create it with `await pgbus.schema.ensure(conn)` or "
+            "`python -m pgbus.schema ensure DSN`."
+        )
     if version < SCHEMA_VERSION:
-        return (f'The pgbus schema is at version {version}, this release of PgBus needs version {SCHEMA_VERSION}. '
-                f'Stop every host and producer, then run `python -m pgbus.schema migrate DSN` '
-                f'(or `await pgbus.schema.migrate(conn)`); see docs/MIGRATION.md.')
-    return (f'The pgbus schema is at version {version}, newer than version {SCHEMA_VERSION} that this release '
-            f'of PgBus supports. Upgrade the pgbus package.')
+        return (
+            f"The pgbus schema is at version {version}, this release of PgBus needs version {SCHEMA_VERSION}. "
+            f"Stop every host and producer, then run `python -m pgbus.schema migrate DSN` "
+            f"(or `await pgbus.schema.migrate(conn)`); see docs/MIGRATION.md."
+        )
+    return (
+        f"The pgbus schema is at version {version}, newer than version {SCHEMA_VERSION} that this release "
+        f"of PgBus supports. Upgrade the pgbus package."
+    )
 
 
 async def ensure(conn: asyncpg.Connection) -> None:
@@ -66,7 +73,7 @@ async def ensure(conn: asyncpg.Connection) -> None:
         version = await current_version(conn)
         if version is None:
             await conn.execute(sql("v2.sql"))
-            logger.info('Created the pgbus schema, version %d', SCHEMA_VERSION)
+            logger.info("Created the pgbus schema, version %d", SCHEMA_VERSION)
         elif version != SCHEMA_VERSION:
             raise SchemaVersionMismatch(_mismatch_message(version))
 
@@ -82,10 +89,10 @@ async def migrate(conn: asyncpg.Connection) -> int | None:
         version = await current_version(conn)
         if version is None:
             await conn.execute(sql("v2.sql"))
-            logger.info('Created the pgbus schema, version %d', SCHEMA_VERSION)
+            logger.info("Created the pgbus schema, version %d", SCHEMA_VERSION)
         elif version == 1:
             await conn.execute(sql("migrate_v1_to_v2.sql"))
-            logger.info('Migrated the pgbus schema from version 1 to version %d', SCHEMA_VERSION)
+            logger.info("Migrated the pgbus schema from version 1 to version %d", SCHEMA_VERSION)
         elif version != SCHEMA_VERSION:
             raise SchemaVersionMismatch(_mismatch_message(version))
     return version

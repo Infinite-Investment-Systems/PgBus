@@ -1,10 +1,11 @@
 """Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); otherwise every test is skipped."""
+
 import asyncio
 import contextlib
 import os
 import time
 import uuid
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 import asyncpg
 import pytest
@@ -57,8 +58,13 @@ async def db(prefix):
     try:
         yield conn
     finally:
-        for table in ("pgbus.message", "pgbus.dead_letter", "pgbus.message_log", "pgbus.registration",
-                      "public.pgbus_test_side_effect"):
+        for table in (
+            "pgbus.message",
+            "pgbus.dead_letter",
+            "pgbus.message_log",
+            "pgbus.registration",
+            "public.pgbus_test_side_effect",
+        ):
             await conn.execute(f"DELETE FROM {table} WHERE queue_name LIKE $1", prefix + "%")
         for record in (handlers.CALLS, handlers.CONNECTIONS):
             for queue in [q for q in record if q.startswith(prefix)]:
@@ -129,13 +135,16 @@ async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 
 
 
 async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
-    return await db.fetchval("SELECT pid FROM pg_stat_activity WHERE application_name = left($1, 63) LIMIT 1",
-                             "pgbus-host-" + "-".join(queues))
+    return await db.fetchval(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = left($1, 63) LIMIT 1",
+        "pgbus-host-" + "-".join(queues),
+    )
 
 
 @contextlib.asynccontextmanager
-async def running_host(bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings,
-                       polling: bool = True):
+async def running_host(
+    bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings, polling: bool = True
+):
     """Run Host.start() in the background until its listener connection is up.
 
     polling=False turns the adaptive poll off, so only notifications (and retry timers) wake the queues.

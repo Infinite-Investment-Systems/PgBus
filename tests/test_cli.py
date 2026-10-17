@@ -1,4 +1,5 @@
 """Phase 3: the `pgbus` command line."""
+
 import io
 import subprocess
 import sys
@@ -26,7 +27,13 @@ async def insert_dead_letter(db, queue: str, error: str, message_type: str = "ms
     key = uuid.uuid4()
     await db.execute(
         """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, attempts, last_error)
-           VALUES($1, $2, $3, 'p', $4, $5)""", key, queue, message_type, attempts, error)
+           VALUES($1, $2, $3, 'p', $4, $5)""",
+        key,
+        queue,
+        message_type,
+        attempts,
+        error,
+    )
     return key
 
 
@@ -42,17 +49,31 @@ async def test_queues_shows_counts_per_queue(bus, db, prefix):
     for payload in ("a", "b", "c", "d"):
         await bus.send(queue, "msg", payload=payload)
     await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), 600)
-    await db.execute("UPDATE pgbus.message SET attempts = 1, locked_until = now() + interval '1 minute', "
-                     "enqueued_at = now() - interval '2 minutes' WHERE queue_name = $1 AND payload = 'a'", queue)
-    await db.execute("UPDATE pgbus.message SET attempts = 2, scheduled_at = now() - interval '90 seconds' "
-                     "WHERE queue_name = $1 AND payload = 'b'", queue)
+    await db.execute(
+        "UPDATE pgbus.message SET attempts = 1, locked_until = now() + interval '1 minute', "
+        "enqueued_at = now() - interval '2 minutes' WHERE queue_name = $1 AND payload = 'a'",
+        queue,
+    )
+    await db.execute(
+        "UPDATE pgbus.message SET attempts = 2, scheduled_at = now() - interval '90 seconds' "
+        "WHERE queue_name = $1 AND payload = 'b'",
+        queue,
+    )
     await insert_dead_letter(db, queue, "boom")
 
     code, output = await run("queues", POSTGRES_URL)
 
     assert code == 0
-    assert output.splitlines()[0].split() == ["QUEUE", "PENDING", "SCHEDULED", "LEASED", "OLDEST", "PENDING",
-                                              "ATTEMPTS>0", "DEAD"]
+    assert output.splitlines()[0].split() == [
+        "QUEUE",
+        "PENDING",
+        "SCHEDULED",
+        "LEASED",
+        "OLDEST",
+        "PENDING",
+        "ATTEMPTS>0",
+        "DEAD",
+    ]
     # pending b, c, d (a is leased); one deferred; oldest pending is b, due 90 s ago; a and b have attempts.
     name, pending, scheduled, leased, oldest, retrying, dead = row_for(output, queue)
     assert (pending, scheduled, leased, retrying, dead) == ("3", "1", "1", "2", "1")
@@ -61,8 +82,9 @@ async def test_queues_shows_counts_per_queue(bus, db, prefix):
 
 async def test_dead_letters_lists_newest_first_with_the_error_line(db, prefix):
     queue = prefix + "clidl"
-    old = await insert_dead_letter(db, queue, "Traceback (most recent call last):\n  File \"h.py\", line 1\n"
-                                              "ValueError: first failure\n")
+    old = await insert_dead_letter(
+        db, queue, 'Traceback (most recent call last):\n  File "h.py", line 1\nValueError: first failure\n'
+    )
     await db.execute("UPDATE pgbus.dead_letter SET captured_at = now() - interval '1 hour' WHERE key = $1", old)
     new = await insert_dead_letter(db, queue, "The lease expired 3 time(s)\nsecond line", message_type="other")
 
@@ -131,7 +153,10 @@ async def test_purge_log_deletes_old_rows_in_batches(db, prefix):
     for age in ("201 years", "202 years", "203 years", "204 years", "205 years", "1 day"):
         await db.execute(
             """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, processed_at)
-               VALUES(gen_random_uuid(), $1, 'msg', 'p', now() - $2::text::interval)""", queue, age)
+               VALUES(gen_random_uuid(), $1, 'msg', 'p', now() - $2::text::interval)""",
+            queue,
+            age,
+        )
 
     code, output = await run("purge-log", POSTGRES_URL, "--older-than", "73000", "--batch", "2")
 

@@ -1,4 +1,5 @@
 """P1-4: the registration cache has a TTL and is dropped on pgbus_registration_changed."""
+
 import asyncio
 import time
 
@@ -29,8 +30,9 @@ async def test_cache_is_reloaded_after_its_ttl(bus, db, prefix):
 async def test_producer_drops_its_cache_when_a_registration_changes(bus, db, prefix):
     queue = prefix + "watch"
     await register(bus, registration(queue, "ok_handler"))
-    producer = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=2, registration_ttl_seconds=3600,
-                                                watch_registrations=True)
+    producer = await Bus.from_connection_string(
+        POSTGRES_URL, max_pool_size=2, registration_ttl_seconds=3600, watch_registrations=True
+    )
     try:
         assert await producer.send(queue, "msg", payload="a")  # loads the cache and starts watching
         assert await wait_until(lambda: _watching(db), timeout=5)
@@ -46,8 +48,10 @@ async def test_producer_drops_its_cache_when_a_registration_changes(bus, db, pre
 
 
 async def _watching(db) -> bool:
-    return await db.fetchval("SELECT count(*) FROM pg_stat_activity "
-                             "WHERE application_name = 'pgbus-registration-watch'") > 0
+    return (
+        await db.fetchval("SELECT count(*) FROM pg_stat_activity WHERE application_name = 'pgbus-registration-watch'")
+        > 0
+    )
 
 
 async def _cache_says_inactive(producer, queue) -> bool:

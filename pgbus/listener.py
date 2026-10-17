@@ -29,10 +29,12 @@ import contextlib
 import dataclasses
 import enum
 import logging
-import sys
-import asyncpg
 import random
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Union
+import sys
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+import asyncpg
 
 if sys.version_info < (3, 11, 0):
     from async_timeout import timeout
@@ -62,11 +64,11 @@ class Notification:
     __slots__ = ("channel", "payload")
 
     channel: str
-    payload: Optional[str]
+    payload: str | None
 
 
 ConnectFunc = Callable[[], Coroutine[Any, Any, asyncpg.Connection]]
-NotificationOrTimeout = Union[Notification, Timeout]
+NotificationOrTimeout = Notification | Timeout
 NotificationHandler = Callable[[NotificationOrTimeout], Coroutine]
 
 NO_TIMEOUT: float = -1
@@ -81,13 +83,13 @@ class NotificationListener:
 
     async def run(
         self,
-        handler_per_channel: Dict[str, NotificationHandler],
+        handler_per_channel: dict[str, NotificationHandler],
         *,
         policy: ListenPolicy = ListenPolicy.ALL,
         notification_timeout: float = 30,
         max_concurrency_per_channel: int = 1,
-        ready: Optional[asyncio.Event] = None,
-        keepalive_interval: Optional[float] = None,
+        ready: asyncio.Event | None = None,
+        keepalive_interval: float | None = None,
     ) -> None:
         """Listen until cancelled.
 
@@ -97,7 +99,7 @@ class NotificationListener:
         """
         if keepalive_interval is None:
             keepalive_interval = max(1.0, notification_timeout / 3.0)
-        queue_per_channel: Dict[str, "asyncio.Queue[Notification]"] = {
+        queue_per_channel: dict[str, asyncio.Queue[Notification]] = {
             channel: asyncio.Queue() for channel in handler_per_channel.keys()
         }
 
@@ -130,7 +132,7 @@ class NotificationListener:
             await self._cancel_and_await_tasks([read_notifications_task, *process_notifications_tasks])
 
     @staticmethod
-    async def _cancel_and_await_tasks(tasks: "List[asyncio.Task[None]]") -> None:
+    async def _cancel_and_await_tasks(tasks: "list[asyncio.Task[None]]") -> None:
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -148,7 +150,7 @@ class NotificationListener:
         max_concurrency_per_channel: int,
     ) -> None:
         max_parallel = max(1, max_concurrency_per_channel)
-        inflight: Set["asyncio.Task[None]"] = set()
+        inflight: set[asyncio.Task[None]] = set()
 
         async def _invoke(notification: NotificationOrTimeout) -> None:
             try:
@@ -192,10 +194,10 @@ class NotificationListener:
 
     async def _read_notifications(
         self,
-        queue_per_channel: Dict[str, "asyncio.Queue[Notification]"],
+        queue_per_channel: dict[str, "asyncio.Queue[Notification]"],
         check_interval: float,
         collapse: bool = False,
-        ready: Optional[asyncio.Event] = None,
+        ready: asyncio.Event | None = None,
     ) -> None:
         failed_connect_attempts = 1
         connected_before = False
@@ -204,7 +206,6 @@ class NotificationListener:
                 connection = await self._connect()
                 failed_connect_attempts = 1
                 try:
-
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)
                         await connection.add_listener(channel, push)

@@ -9,6 +9,7 @@ logged at DEBUG and otherwise ignored, so instrumentation can never stop message
     metrics = PrometheusMetrics()              # pip install pgbus[prometheus]
     metrics = OpenTelemetryMetrics()           # pip install pgbus[opentelemetry]
 """
+
 from __future__ import annotations
 
 import collections
@@ -39,8 +40,9 @@ class Metrics:
     def handler_started(self, queue: str, message_type: str, attempt: int) -> None:
         """A handler attempt began; `attempt` is 1 for the first."""
 
-    def handler_finished(self, queue: str, message_type: str, outcome: Outcome, duration_seconds: float,
-                         attempt: int) -> None:
+    def handler_finished(
+        self, queue: str, message_type: str, outcome: Outcome, duration_seconds: float, attempt: int
+    ) -> None:
         """A handler attempt ended with `outcome` after `duration_seconds`."""
 
     def message_dead_lettered(self, queue: str, message_type: str) -> None:
@@ -88,7 +90,7 @@ def emit(metrics: Metrics, hook: str, *args: Any) -> None:
     try:
         getattr(metrics, hook)(*args)
     except Exception:
-        logger.debug('Metrics hook %s failed', hook, exc_info=True)
+        logger.debug("Metrics hook %s failed", hook, exc_info=True)
 
 
 # --------------------------------------------------------------------------------------------------------------
@@ -140,8 +142,12 @@ class InMemoryMetrics(Metrics):
     def histogram(self, name: str, **labels: Any) -> list[float]:
         """Every value observed for `name` under matching labels."""
         with self._lock:
-            return [v for (k, stored), values in self.histograms.items()
-                    if k == name and self._matches(stored, labels) for v in values]
+            return [
+                v
+                for (k, stored), values in self.histograms.items()
+                if k == name and self._matches(stored, labels)
+                for v in values
+            ]
 
     def gauge(self, name: str, **labels: Any) -> float | None:
         """The last value set for `name` with exactly these labels, or None."""
@@ -207,8 +213,10 @@ def _require(module: str, extra: str) -> Any:
     try:
         return importlib.import_module(module)
     except ImportError as ex:
-        raise ImportError(f'{module} is not installed; install it with `pip install pgbus[{extra}]` '
-                          f'(or `pip install {module.split(".")[0].replace("_", "-")}`)') from ex
+        raise ImportError(
+            f"{module} is not installed; install it with `pip install pgbus[{extra}]` "
+            f"(or `pip install {module.split('.')[0].replace('_', '-')}`)"
+        ) from ex
 
 
 class PrometheusMetrics(Metrics):
@@ -222,8 +230,9 @@ class PrometheusMetrics(Metrics):
     where they apply, topic for publishes.
     """
 
-    def __init__(self, registry: Any = None, namespace: str = "pgbus",
-                 duration_buckets: tuple[float, ...] | None = None):
+    def __init__(
+        self, registry: Any = None, namespace: str = "pgbus", duration_buckets: tuple[float, ...] | None = None
+    ):
         prom = _require("prometheus_client", "prometheus")
         kw: dict[str, Any] = {"namespace": namespace}
         if registry is not None:
@@ -237,19 +246,22 @@ class PrometheusMetrics(Metrics):
             hist_kw["buckets"] = duration_buckets
         self._duration = prom.Histogram("handler_duration_seconds", "Handler attempt duration", qt, **hist_kw)
         self._dead = prom.Counter("dead_letters", "Messages moved to the dead letters", qt, **kw)
-        self._sent = prom.Counter("messages_sent", "Messages inserted or dropped as duplicates",
-                                  qt + ("deduplicated",), **kw)
+        self._sent = prom.Counter(
+            "messages_sent", "Messages inserted or dropped as duplicates", qt + ("deduplicated",), **kw
+        )
         self._published = prom.Counter("messages_published", "publish() calls", ("topic",), **kw)
         self._copies = prom.Counter("published_copies", "Copies sent by publish()", ("topic",), **kw)
         self._notified = prom.Counter("notifications_sent", "NOTIFYs sent", ("queue",), **kw)
         self._renewed = prom.Counter("leases_renewed", "Lease renewals", ("queue",), **kw)
-        self._expired = prom.Counter("leases_expired", "Messages pulled again after their lease expired",
-                                     ("queue",), **kw)
+        self._expired = prom.Counter(
+            "leases_expired", "Messages pulled again after their lease expired", ("queue",), **kw
+        )
         self._workers = prom.Gauge("workers_active", "Worker tasks running", ("queue",), **kw)
         self._recycled = prom.Counter("process_pool_recycled", "Sub-process workers replaced", ("reason",), **kw)
         self._depth = prom.Gauge("queue_depth", "Messages due in the queue", ("queue",), **kw)
-        self._age = prom.Gauge("oldest_message_age_seconds", "Seconds the oldest due message has waited",
-                               ("queue",), **kw)
+        self._age = prom.Gauge(
+            "oldest_message_age_seconds", "Seconds the oldest due message has waited", ("queue",), **kw
+        )
 
     def message_pulled(self, queue, message_type):
         self._pulled.labels(queue, message_type).inc()
@@ -313,6 +325,7 @@ class OpenTelemetryMetrics(Metrics):
         otel = _require("opentelemetry.metrics", "opentelemetry")
         if meter is None:
             from pgbus import __version__
+
             meter = otel.get_meter("pgbus", __version__, meter_provider=meter_provider)
         self._pulled = meter.create_counter("pgbus.messages.pulled", unit="{message}")
         self._in_progress = meter.create_up_down_counter("pgbus.handlers.in_progress", unit="{attempt}")
@@ -330,15 +343,16 @@ class OpenTelemetryMetrics(Metrics):
         # Gauges are observed: the sampler stores the last values and the SDK reads them when it collects.
         self._depths: dict[str, float] = {}
         self._ages: dict[str, float] = {}
-        meter.create_observable_gauge("pgbus.queue.depth", callbacks=[self._observer(otel, self._depths)],
-                                      unit="{message}")
-        meter.create_observable_gauge("pgbus.queue.oldest_age", callbacks=[self._observer(otel, self._ages)],
-                                      unit="s")
+        meter.create_observable_gauge(
+            "pgbus.queue.depth", callbacks=[self._observer(otel, self._depths)], unit="{message}"
+        )
+        meter.create_observable_gauge("pgbus.queue.oldest_age", callbacks=[self._observer(otel, self._ages)], unit="s")
 
     @staticmethod
     def _observer(otel: Any, values: dict[str, float]):
         def observe(_options: Any):
             return [otel.Observation(v, {"queue": q}) for q, v in list(values.items())]
+
         return observe
 
     def message_pulled(self, queue, message_type):

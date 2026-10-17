@@ -1,4 +1,5 @@
 """Phase 3: metrics hooks, the in-memory, Prometheus and OpenTelemetry adapters, and the depth helpers."""
+
 import asyncio
 import sys
 
@@ -88,8 +89,9 @@ async def test_deduplicated_send_is_counted(mbus, metrics, db, prefix):
 async def test_publish_fan_out_is_counted(mbus, metrics, db, prefix):
     topic = prefix + "mtopic"
     q1, q2 = prefix + "mpub1", prefix + "mpub2"
-    await register(mbus, registration(q1, "ok_handler", topic_name=topic),
-                   registration(q2, "ok_handler", topic_name=topic))
+    await register(
+        mbus, registration(q1, "ok_handler", topic_name=topic), registration(q2, "ok_handler", topic_name=topic)
+    )
 
     assert await mbus.publish(topic, payload="event") == 2
 
@@ -100,11 +102,16 @@ async def test_publish_fan_out_is_counted(mbus, metrics, db, prefix):
 
 async def test_lease_renewal_and_expiry_are_counted(mbus, metrics, db, prefix, settings):
     renewed, expired = prefix + "mrenew", prefix + "mexpired"
-    await register(mbus, registration(renewed, "leased_sleep_handler", execution_mode="leased", lease_seconds=0.6),
-                   registration(expired, "ok_handler", execution_mode="leased"))
+    await register(
+        mbus,
+        registration(renewed, "leased_sleep_handler", execution_mode="leased", lease_seconds=0.6),
+        registration(expired, "ok_handler", execution_mode="leased"),
+    )
     await mbus.send(expired, "msg", payload="orphaned")
-    await db.execute("UPDATE pgbus.message SET attempts = 1, locked_until = now() - interval '1 second' "
-                     "WHERE queue_name = $1", expired)
+    await db.execute(
+        "UPDATE pgbus.message SET attempts = 1, locked_until = now() - interval '1 second' WHERE queue_name = $1",
+        expired,
+    )
 
     async with running_host(mbus, db, [renewed, expired], settings):
         await mbus.send(renewed, "msg", payload="1.2")
@@ -199,6 +206,7 @@ async def test_process_pool_reports_recycled_workers(tmp_path):
 
 
 # --- adapters ------------------------------------------------------------------------------------------------------
+
 
 def _drive(metrics: Metrics) -> None:
     metrics.message_pulled("q", "t")

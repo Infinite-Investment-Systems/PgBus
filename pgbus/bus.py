@@ -1,4 +1,5 @@
 """The producer side: send commands, publish events, defer messages."""
+
 from __future__ import annotations
 
 import asyncio
@@ -8,7 +9,8 @@ import hashlib
 import logging
 import uuid
 import weakref
-from typing import AsyncIterator, Iterable, Literal, overload
+from collections.abc import AsyncIterator, Iterable
+from typing import Literal, overload
 
 import asyncpg
 import uuid6
@@ -33,12 +35,12 @@ logger = logging.getLogger(__name__)
 
 def payload_hash(payload: str) -> bytes:
     """sha256 of the UTF-8 payload: what duplicate prevention compares."""
-    return hashlib.sha256(payload.encode('utf-8')).digest()
+    return hashlib.sha256(payload.encode("utf-8")).digest()
 
 
 def _raw_connection(conn: asyncpg.connection.Connection) -> asyncpg.connection.Connection:
     """The asyncpg Connection behind a pool proxy (proxies cannot be weakly referenced)."""
-    return getattr(conn, '_con', None) or conn
+    return getattr(conn, "_con", None) or conn
 
 
 class Bus:
@@ -56,9 +58,17 @@ class Bus:
     bus.flush_notifications(conn)` after COMMIT; forgetting it only costs latency, because hosts poll.
     """
 
-    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30, *,
-                 notify_mode: NotifyMode = "after_commit", notify_debounce_ms: float = 50,
-                 registration_ttl_seconds: float = 60, dsn: str | None = None, metrics: Metrics | None = None):
+    def __init__(
+        self,
+        pg_pool: asyncpg.Pool,
+        acquire_timeout: float | None = 30,
+        *,
+        notify_mode: NotifyMode = "after_commit",
+        notify_debounce_ms: float = 50,
+        registration_ttl_seconds: float = 60,
+        dsn: str | None = None,
+        metrics: Metrics | None = None,
+    ):
         """
         Args:
             pg_pool: The asyncpg pool used whenever a call is made without conn=.
@@ -78,16 +88,16 @@ class Bus:
                      metrics of its own uses these.
         """
         if notify_mode not in NOTIFY_MODES:
-            raise ValueError(f'notify_mode must be one of {NOTIFY_MODES}, not {notify_mode!r}')
+            raise ValueError(f"notify_mode must be one of {NOTIFY_MODES}, not {notify_mode!r}")
         if notify_debounce_ms < 0:
-            raise ValueError('notify_debounce_ms must not be negative')
+            raise ValueError("notify_debounce_ms must not be negative")
         self.pool = pg_pool
         self.metrics: Metrics = metrics if metrics is not None else NullMetrics()
         self.acquire_timeout = acquire_timeout
         self.notify_mode: NotifyMode = notify_mode
         self.notify_debounce_ms = notify_debounce_ms
         if registration_ttl_seconds < 0:
-            raise ValueError('registration_ttl_seconds must not be negative')
+            raise ValueError("registration_ttl_seconds must not be negative")
         self.registration_ttl_seconds = registration_ttl_seconds
         self._dsn = dsn
         self._registrations: dict[tuple[str, str], Registration] = {}
@@ -95,26 +105,27 @@ class Bus:
         self._watch_task: asyncio.Task | None = None
         self._schema_checked = False
         # Queues touched by sends inside a transaction PgBus does not own, per connection.
-        self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = \
-            weakref.WeakKeyDictionary()
+        self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = weakref.WeakKeyDictionary()
         # Debounced mode: when each queue was last notified, and the trailing notifications still to send.
         self._last_notified: dict[str, float] = {}
         self._trailing: dict[str, float] = {}
         self._trailing_task: asyncio.Task | None = None
 
     @classmethod
-    async def from_connection_string(cls,
-                                     connection_string: str,
-                                     pool_name: str = 'PgBus-Pool',
-                                     min_pool_size: int = 1,
-                                     max_pool_size: int = 10,
-                                     acquire_timeout: float | None = 30,
-                                     check_schema: bool = True,
-                                     notify_mode: NotifyMode = "after_commit",
-                                     notify_debounce_ms: float = 50,
-                                     registration_ttl_seconds: float = 60,
-                                     watch_registrations: bool = False,
-                                     metrics: Metrics | None = None) -> Bus:
+    async def from_connection_string(
+        cls,
+        connection_string: str,
+        pool_name: str = "PgBus-Pool",
+        min_pool_size: int = 1,
+        max_pool_size: int = 10,
+        acquire_timeout: float | None = 30,
+        check_schema: bool = True,
+        notify_mode: NotifyMode = "after_commit",
+        notify_debounce_ms: float = 50,
+        registration_ttl_seconds: float = 60,
+        watch_registrations: bool = False,
+        metrics: Metrics | None = None,
+    ) -> Bus:
         """Create a Bus with its own pool.
 
         Args:
@@ -132,14 +143,22 @@ class Bus:
                                  changes within registration_ttl_seconds. Turn it on when a producer must see
                                  an unregister or a duplicate-prevention change at once.
         """
-        pool = await asyncpg.create_pool(connection_string,
-                                         statement_cache_size=0,
-                                         server_settings={'application_name': pool_name},
-                                         min_size=min_pool_size,
-                                         max_size=max_pool_size)
-        bus = cls(pg_pool=pool, acquire_timeout=acquire_timeout, notify_mode=notify_mode,
-                  notify_debounce_ms=notify_debounce_ms, registration_ttl_seconds=registration_ttl_seconds,
-                  dsn=connection_string if watch_registrations else None, metrics=metrics)
+        pool = await asyncpg.create_pool(
+            connection_string,
+            statement_cache_size=0,
+            server_settings={"application_name": pool_name},
+            min_size=min_pool_size,
+            max_size=max_pool_size,
+        )
+        bus = cls(
+            pg_pool=pool,
+            acquire_timeout=acquire_timeout,
+            notify_mode=notify_mode,
+            notify_debounce_ms=notify_debounce_ms,
+            registration_ttl_seconds=registration_ttl_seconds,
+            dsn=connection_string if watch_registrations else None,
+            metrics=metrics,
+        )
         if check_schema:
             try:
                 await bus.check_schema()
@@ -185,10 +204,11 @@ class Bus:
             return await self.pool.acquire(timeout=timeout)
         except asyncio.TimeoutError as ex:
             raise PoolAcquireTimeout(
-                f'No connection became free in the PgBus pool within {timeout} s '
-                f'(max_size={self.pool.get_max_size()}). Every connection is probably held: each host worker '
-                f'keeps one for as long as it runs, so a handler that calls the bus without conn= needs a '
-                f'second one. Use context.send/publish/defer, or enlarge the pool.') from ex
+                f"No connection became free in the PgBus pool within {timeout} s "
+                f"(max_size={self.pool.get_max_size()}). Every connection is probably held: each host worker "
+                f"keeps one for as long as it runs, so a handler that calls the bus without conn= needs a "
+                f"second one. Use context.send/publish/defer, or enlarge the pool."
+            ) from ex
 
     @contextlib.asynccontextmanager
     async def connection(self, timeout: float | None = _DEFAULT) -> AsyncIterator[asyncpg.connection.Connection]:
@@ -244,9 +264,9 @@ class Bus:
         """Forget the notifications remembered on `conn`, after its transaction rolled back."""
         self._pending.pop(_raw_connection(conn), None)
 
-    async def flush_notifications(self, conn: asyncpg.connection.Connection, *,
-                                  mode: NotifyMode | None = None,
-                                  debounce_ms: float | None = None) -> None:
+    async def flush_notifications(
+        self, conn: asyncpg.connection.Connection, *, mode: NotifyMode | None = None, debounce_ms: float | None = None
+    ) -> None:
         """Notify every queue that got a message in the transaction just committed on `conn`.
 
         Call it after committing a transaction in which you passed conn= to send/publish/defer/schedule:
@@ -258,7 +278,7 @@ class Bus:
         `mode` and `debounce_ms` override the bus's notify_mode and notify_debounce_ms for this call.
         """
         if conn.is_in_transaction():
-            raise RuntimeError('flush_notifications() must be called after the transaction has committed')
+            raise RuntimeError("flush_notifications() must be called after the transaction has committed")
         queues = self._pending.pop(_raw_connection(conn), None)
         if not queues:
             return
@@ -281,11 +301,12 @@ class Bus:
         # for microseconds. The payload is empty: hosts never read it.
         await conn.execute(
             "SELECT set_config('synchronous_commit', 'off', true), pg_notify(q, '') FROM unnest($1::text[]) q",
-            sorted(queues))
-        logger.debug('Notified %s', ', '.join(sorted(queues)))
+            sorted(queues),
+        )
+        logger.debug("Notified %s", ", ".join(sorted(queues)))
         for queue in queues:
             if queue != REGISTRATION_CHANNEL:
-                emit(self.metrics, 'notification_sent', queue)
+                emit(self.metrics, "notification_sent", queue)
 
     def _debounce(self, queues: set[str], window_ms: float) -> list[str]:
         """The queues to notify now; the others get one trailing notification at the end of their window."""
@@ -303,7 +324,7 @@ class Bus:
             else:
                 self._trailing[queue] = last + window
         if self._trailing and (self._trailing_task is None or self._trailing_task.done()):
-            self._trailing_task = loop.create_task(self._send_trailing(), name='pgbus.bus.debounce')
+            self._trailing_task = loop.create_task(self._send_trailing(), name="pgbus.bus.debounce")
         return due_now
 
     async def _send_trailing(self) -> None:
@@ -322,17 +343,19 @@ class Bus:
                     await self._notify_now(conn, due)
             except Exception:
                 # Hosts poll, so a lost notification costs latency only.
-                logger.warning('Could not send debounced notifications for %s', due, exc_info=True)
+                logger.warning("Could not send debounced notifications for %s", due, exc_info=True)
 
     # ----------------------------------------------------------------------------------------------------------
     # Producing
 
-    async def publish(self,
-                      topic_name: str,
-                      payload: str,
-                      priority: int = 0,
-                      correlation_key: str | None = None,
-                      conn: asyncpg.connection.Connection | None = None) -> int:
+    async def publish(
+        self,
+        topic_name: str,
+        payload: str,
+        priority: int = 0,
+        correlation_key: str | None = None,
+        conn: asyncpg.connection.Connection | None = None,
+    ) -> int:
         """Publish an event: send a copy to every queue registered for `topic_name` (fan-out).
 
         Returns the number of queues that received a copy (a subscriber that prevents duplicates and already
@@ -341,24 +364,31 @@ class Bus:
         async with self._use(conn) as conn:
             subscribers = await self._subscribers(topic_name, conn)
             if not subscribers:
-                logger.debug('There are no registered queues for topic %s', topic_name)
-                emit(self.metrics, 'message_published', topic_name, 0)
+                logger.debug("There are no registered queues for topic %s", topic_name)
+                emit(self.metrics, "message_published", topic_name, 0)
                 return 0
             sent = 0
             async with self._transaction(conn):
                 for reg in subscribers:
-                    sent += await self.send(queue_name=reg.queue_name, message_type=reg.message_type,
-                                            payload=payload, priority=priority, correlation_key=correlation_key,
-                                            conn=conn)
-            emit(self.metrics, 'message_published', topic_name, sent)
+                    sent += await self.send(
+                        queue_name=reg.queue_name,
+                        message_type=reg.message_type,
+                        payload=payload,
+                        priority=priority,
+                        correlation_key=correlation_key,
+                        conn=conn,
+                    )
+            emit(self.metrics, "message_published", topic_name, sent)
             return sent
 
-    async def _insert_message(self,
-                              message: Message,
-                              registration: Registration,
-                              conn: asyncpg.connection.Connection,
-                              delay_seconds: float = 0,
-                              at: datetime.datetime | None = None) -> bool:
+    async def _insert_message(
+        self,
+        message: Message,
+        registration: Registration,
+        conn: asyncpg.connection.Connection,
+        delay_seconds: float = 0,
+        at: datetime.datetime | None = None,
+    ) -> bool:
         """Insert one message, due at `at` or `delay_seconds` from now; False when duplicate prevention dropped it."""
         key = await conn.fetchval(
             """INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash, deduplicate,
@@ -367,19 +397,28 @@ class Bus:
                       COALESCE($9::timestamptz, STATEMENT_TIMESTAMP() + $10 * interval '1 second'))
                ON CONFLICT (queue_name, message_type, payload_hash) WHERE deduplicate DO NOTHING
                RETURNING key""",
-            message.key, message.queue_name, message.message_type, message.payload, payload_hash(message.payload),
-            registration.prevent_duplication, message.priority, message.correlation_key, at, float(delay_seconds))
+            message.key,
+            message.queue_name,
+            message.message_type,
+            message.payload,
+            payload_hash(message.payload),
+            registration.prevent_duplication,
+            message.priority,
+            message.correlation_key,
+            at,
+            float(delay_seconds),
+        )
         if key is None:
-            logger.debug('An identical message is already queued for %s@%s', message.message_type,
-                         message.queue_name)
+            logger.debug("An identical message is already queued for %s@%s", message.message_type, message.queue_name)
             return False
         # Wake the hosts once this commits; for a message due later, they arm a timer for when it is due.
         self._touch(conn, message.queue_name)
-        logger.debug('Message %s has been pushed to %s@%s', message.key, message.message_type, message.queue_name)
+        logger.debug("Message %s has been pushed to %s@%s", message.key, message.message_type, message.queue_name)
         return True
 
-    async def _get_registration(self, queue_name: str, message_type: str,
-                                conn: asyncpg.connection.Connection | None = None) -> Registration:
+    async def _get_registration(
+        self, queue_name: str, message_type: str, conn: asyncpg.connection.Connection | None = None
+    ) -> Registration:
         key = (queue_name, message_type)
         fresh = await self._ensure_registrations(conn)
         if key not in self._registrations and not fresh:
@@ -417,9 +456,9 @@ class Bus:
             if not self._schema_checked:
                 await self.check_schema(conn)
             rows = await conn.fetch("SELECT * FROM pgbus.registration")
-        self._registrations = {(r['queue_name'], r['message_type']): Registration(**r) for r in rows}
+        self._registrations = {(r["queue_name"], r["message_type"]): Registration(**r) for r in rows}
         self._registrations_loaded_at = loaded_at
-        logger.debug('Loaded %d registrations', len(rows))
+        logger.debug("Loaded %d registrations", len(rows))
 
     def _start_watching(self) -> None:
         if self._dsn is None or (self._watch_task is not None and not self._watch_task.done()):
@@ -427,20 +466,31 @@ class Bus:
         dsn = self._dsn
 
         async def connect() -> asyncpg.Connection:
-            return await asyncpg.connect(dsn, statement_cache_size=0, timeout=5, command_timeout=10,
-                                         server_settings={'application_name': 'pgbus-registration-watch'})
+            return await asyncpg.connect(
+                dsn,
+                statement_cache_size=0,
+                timeout=5,
+                command_timeout=10,
+                server_settings={"application_name": "pgbus-registration-watch"},
+            )
 
         async def on_change(_: NotificationOrTimeout) -> None:
-            logger.debug('Registrations changed; dropping the cache')
+            logger.debug("Registrations changed; dropping the cache")
             self.invalidate_registrations()
 
         self._watch_task = asyncio.get_running_loop().create_task(
-            NotificationListener(connect).run({REGISTRATION_CHANNEL: on_change}, policy=ListenPolicy.LAST,
-                                              notification_timeout=-1, keepalive_interval=30),
-            name='pgbus.bus.registration-watch')
+            NotificationListener(connect).run(
+                {REGISTRATION_CHANNEL: on_change},
+                policy=ListenPolicy.LAST,
+                notification_timeout=-1,
+                keepalive_interval=30,
+            ),
+            name="pgbus.bus.registration-watch",
+        )
 
-    async def set_registration_active(self, queue_name: str, message_type: str, active: bool,
-                                      conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def set_registration_active(
+        self, queue_name: str, message_type: str, active: bool, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """Pause (False) or resume (True) a registration; False when it does not exist.
 
         A paused registration still accepts messages; hosts stop pulling them until it is resumed.
@@ -450,13 +500,17 @@ class Bus:
                 found = await conn.fetchval(
                     """UPDATE pgbus.registration SET is_active = $3, updated_at = STATEMENT_TIMESTAMP()
                        WHERE queue_name = $1 AND message_type = $2 RETURNING TRUE""",
-                    queue_name, message_type, active)
+                    queue_name,
+                    message_type,
+                    active,
+                )
                 if found:
                     self.registrations_changed(conn)
         return bool(found)
 
-    async def unregister(self, queue_name: str, message_type: str,
-                         conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def unregister(
+        self, queue_name: str, message_type: str, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """Delete a registration, so producers can no longer send that type to that queue; False when absent.
 
         Messages already queued stay and are still handled by hosts that have the handler.
@@ -465,7 +519,9 @@ class Bus:
             async with self._transaction(conn):
                 found = await conn.fetchval(
                     "DELETE FROM pgbus.registration WHERE queue_name = $1 AND message_type = $2 RETURNING TRUE",
-                    queue_name, message_type)
+                    queue_name,
+                    message_type,
+                )
                 if found:
                     self.registrations_changed(conn)
         return bool(found)
@@ -475,10 +531,16 @@ class Bus:
         self.invalidate_registrations()
         self._pending.setdefault(_raw_connection(conn), set()).add(REGISTRATION_CHANNEL)
 
-    async def send(self, queue_name: str, message_type: str, payload: str, priority: int = 0,
-                   correlation_key: str | None = None,
-                   conn: asyncpg.connection.Connection | None = None,
-                   raise_on_duplicate: bool = False) -> bool:
+    async def send(
+        self,
+        queue_name: str,
+        message_type: str,
+        payload: str,
+        priority: int = 0,
+        correlation_key: str | None = None,
+        conn: asyncpg.connection.Connection | None = None,
+        raise_on_duplicate: bool = False,
+    ) -> bool:
         """Send a command to one queue.
 
         When the registration prevents duplicates and a message with the same payload is already queued for
@@ -489,20 +551,25 @@ class Bus:
             # The registration lookup runs on the same connection, so a send never holds two pool connections.
             reg = await self._get_registration(queue_name, message_type, conn)
             if not reg.is_active:
-                logger.debug('%s@%s is paused; the message waits until it is resumed', message_type, queue_name)
-            message = Message(key=uuid6.uuid7(), queue_name=queue_name, message_type=message_type,
-                              payload=payload, priority=priority, correlation_key=correlation_key)
+                logger.debug("%s@%s is paused; the message waits until it is resumed", message_type, queue_name)
+            message = Message(
+                key=uuid6.uuid7(),
+                queue_name=queue_name,
+                message_type=message_type,
+                payload=payload,
+                priority=priority,
+                correlation_key=correlation_key,
+            )
             async with self._transaction(conn):
                 inserted = await self._insert_message(message, reg, conn)
-        emit(self.metrics, 'message_sent', queue_name, message_type, not inserted)
+        emit(self.metrics, "message_sent", queue_name, message_type, not inserted)
         if not inserted and raise_on_duplicate:
             raise DuplicateMessage(queue_name, message_type)
         return inserted
 
-    async def defer(self,
-                    message: Message,
-                    delay: datetime.timedelta | float,
-                    conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def defer(
+        self, message: Message, delay: datetime.timedelta | float, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """Enqueue a copy of `message` (new key) that becomes due `delay` from now (a timedelta or seconds).
 
         Only message.queue_name, message_type, payload, priority and correlation_key are used. The queue is
@@ -512,42 +579,54 @@ class Bus:
         """
         seconds = delay.total_seconds() if isinstance(delay, datetime.timedelta) else float(delay)
         if seconds < 0:
-            raise ValueError('delay must not be negative')
+            raise ValueError("delay must not be negative")
         return await self._enqueue_copy(message, conn, delay_seconds=seconds)
 
-    async def schedule(self,
-                       message: Message,
-                       at: datetime.datetime,
-                       conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def schedule(
+        self, message: Message, at: datetime.datetime, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """Enqueue a copy of `message` (new key) that becomes due at `at`, a timezone-aware datetime.
 
         A time in the past makes it due at once. Otherwise as defer().
         """
         if at.tzinfo is None or at.tzinfo.utcoffset(at) is None:
-            raise ValueError('at must be timezone-aware, e.g. datetime.now(timezone.utc) + timedelta(hours=1)')
+            raise ValueError("at must be timezone-aware, e.g. datetime.now(timezone.utc) + timedelta(hours=1)")
         return await self._enqueue_copy(message, conn, at=at)
 
-    async def _enqueue_copy(self, message: Message, conn: asyncpg.connection.Connection | None, *,
-                            delay_seconds: float = 0, at: datetime.datetime | None = None) -> bool:
+    async def _enqueue_copy(
+        self,
+        message: Message,
+        conn: asyncpg.connection.Connection | None,
+        *,
+        delay_seconds: float = 0,
+        at: datetime.datetime | None = None,
+    ) -> bool:
         async with self._use(conn) as conn:
             reg = await self._get_registration(message.queue_name, message.message_type, conn)
-            message_copy = message.model_copy(update={'key': uuid6.uuid7()})
+            message_copy = message.model_copy(update={"key": uuid6.uuid7()})
             async with self._transaction(conn):
                 inserted = await self._insert_message(message_copy, reg, conn, delay_seconds=delay_seconds, at=at)
-        emit(self.metrics, 'message_sent', message.queue_name, message.message_type, not inserted)
+        emit(self.metrics, "message_sent", message.queue_name, message.message_type, not inserted)
         if inserted:
-            logger.debug('Message %s (%s@%s) is due %s', message_copy.key, message.message_type,
-                         message.queue_name, at or f'in {delay_seconds} s')
+            logger.debug(
+                "Message %s (%s@%s) is due %s",
+                message_copy.key,
+                message.message_type,
+                message.queue_name,
+                at or f"in {delay_seconds} s",
+            )
         return inserted
 
-    async def requeue_dead_letters(self,
-                                   *,
-                                   keys: Iterable[uuid.UUID | str] | None = None,
-                                   queue_name: str | None = None,
-                                   message_type: str | None = None,
-                                   limit: int | None = None,
-                                   all: bool = False,
-                                   conn: asyncpg.connection.Connection | None = None) -> int:
+    async def requeue_dead_letters(
+        self,
+        *,
+        keys: Iterable[uuid.UUID | str] | None = None,
+        queue_name: str | None = None,
+        message_type: str | None = None,
+        limit: int | None = None,
+        all: bool = False,
+        conn: asyncpg.connection.Connection | None = None,
+    ) -> int:
         """Move dead letters back into their queues, keeping their keys; returns how many moved.
 
         Select them by `keys`, or by `queue_name` (and optionally `message_type`); moving every dead letter
@@ -557,7 +636,7 @@ class Bus:
         """
         key_list = [uuid.UUID(str(k)) for k in keys] if keys is not None else None
         if key_list is None and queue_name is None and not all:
-            raise ValueError('Pass keys=, queue_name= or all=True to choose the dead letters to requeue')
+            raise ValueError("Pass keys=, queue_name= or all=True to choose the dead letters to requeue")
         async with self._use(conn) as conn:
             async with self._transaction(conn):
                 rows = await conn.fetch(
@@ -587,18 +666,23 @@ class Bus:
                        USING moved
                        WHERE d.key = moved.key
                        RETURNING moved.queue_name""",
-                    key_list, queue_name, message_type, limit)
+                    key_list,
+                    queue_name,
+                    message_type,
+                    limit,
+                )
                 for row in rows:
-                    self._touch(conn, row['queue_name'])
-        logger.debug('Requeued %d dead letter(s)', len(rows))
+                    self._touch(conn, row["queue_name"])
+        logger.debug("Requeued %d dead letter(s)", len(rows))
         return len(rows)
 
     # ----------------------------------------------------------------------------------------------------------
     # Monitoring
 
     @overload
-    async def queue_depth(self, conn: asyncpg.connection.Connection | None = None, queue_name: None = None
-                          ) -> dict[str, int]: ...
+    async def queue_depth(
+        self, conn: asyncpg.connection.Connection | None = None, queue_name: None = None
+    ) -> dict[str, int]: ...
 
     @overload
     async def queue_depth(self, conn: asyncpg.connection.Connection | None = None, *, queue_name: str) -> int: ...
@@ -614,17 +698,18 @@ class Bus:
                 """SELECT queue_name, count(*) AS n FROM pgbus.message
                    WHERE scheduled_at <= STATEMENT_TIMESTAMP() AND ($1::text IS NULL OR queue_name = $1)
                    GROUP BY queue_name""",
-                queue_name)
-        counts = {r['queue_name']: r['n'] for r in rows}
+                queue_name,
+            )
+        counts = {r["queue_name"]: r["n"] for r in rows}
         return counts.get(queue_name, 0) if queue_name is not None else counts
 
     @overload
-    async def dead_letter_count(self, conn: asyncpg.connection.Connection | None = None, queue_name: None = None
-                                ) -> dict[str, int]: ...
+    async def dead_letter_count(
+        self, conn: asyncpg.connection.Connection | None = None, queue_name: None = None
+    ) -> dict[str, int]: ...
 
     @overload
-    async def dead_letter_count(self, conn: asyncpg.connection.Connection | None = None, *, queue_name: str
-                                ) -> int: ...
+    async def dead_letter_count(self, conn: asyncpg.connection.Connection | None = None, *, queue_name: str) -> int: ...
 
     async def dead_letter_count(self, conn=None, queue_name=None):
         """Dead letters, for `queue_name` or (as a dict) for every queue that has any."""
@@ -633,12 +718,14 @@ class Bus:
                 """SELECT queue_name, count(*) AS n FROM pgbus.dead_letter
                    WHERE $1::text IS NULL OR queue_name = $1
                    GROUP BY queue_name""",
-                queue_name)
-        counts = {r['queue_name']: r['n'] for r in rows}
+                queue_name,
+            )
+        counts = {r["queue_name"]: r["n"] for r in rows}
         return counts.get(queue_name, 0) if queue_name is not None else counts
 
-    async def due_stats(self, queue_names: Iterable[str], conn: asyncpg.connection.Connection | None = None
-                        ) -> dict[str, tuple[int, float]]:
+    async def due_stats(
+        self, queue_names: Iterable[str], conn: asyncpg.connection.Connection | None = None
+    ) -> dict[str, tuple[int, float]]:
         """(queue_depth, seconds the oldest due message has been due) for each of `queue_names`."""
         names = list(queue_names)
         async with self._use(conn) as conn:
@@ -648,5 +735,6 @@ class Bus:
                    FROM unnest($1::text[]) q
                    LEFT JOIN pgbus.message m ON m.queue_name = q AND m.scheduled_at <= STATEMENT_TIMESTAMP()
                    GROUP BY q""",
-                names)
-        return {r['queue_name']: (r['depth'], r['age']) for r in rows}
+                names,
+            )
+        return {r["queue_name"]: (r["depth"], r["age"]) for r in rows}

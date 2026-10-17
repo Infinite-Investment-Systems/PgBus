@@ -1,4 +1,5 @@
 """The PgBus exception hierarchy. Every exception the library raises on purpose derives from PgBusError."""
+
 from __future__ import annotations
 
 
@@ -19,7 +20,7 @@ class RegistrationNotFound(PgBusError, LookupError):
     def __init__(self, queue_name: str, message_type: str):
         self.queue_name = queue_name
         self.message_type = message_type
-        super().__init__(f'{message_type}@{queue_name} is not registered in pgbus.registration')
+        super().__init__(f"{message_type}@{queue_name} is not registered in pgbus.registration")
 
 
 class DuplicateMessage(PgBusError):
@@ -28,7 +29,7 @@ class DuplicateMessage(PgBusError):
     def __init__(self, queue_name: str, message_type: str):
         self.queue_name = queue_name
         self.message_type = message_type
-        super().__init__(f'A message with the same payload is already queued for {message_type}@{queue_name}')
+        super().__init__(f"A message with the same payload is already queued for {message_type}@{queue_name}")
 
 
 class HandlerTimeout(PgBusError, TimeoutError):
@@ -50,8 +51,15 @@ class SubProcessHandlerError(PgBusError):
     when the process ended without reporting a result (killed, crashed, os._exit()).
     """
 
-    def __init__(self, message: str, *, exception_type: str | None = None, child_message: str | None = None,
-                 child_traceback: str | None = None, exit_code: int | None = None):
+    def __init__(
+        self,
+        message: str,
+        *,
+        exception_type: str | None = None,
+        child_message: str | None = None,
+        child_traceback: str | None = None,
+        exit_code: int | None = None,
+    ):
         self.exception_type = exception_type
         self.child_message = child_message
         self.child_traceback = child_traceback

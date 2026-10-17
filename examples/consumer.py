@@ -1,15 +1,16 @@
 """Run a host for the example queues: `python -m examples.consumer` with POSTGRES_URL set."""
+
 import asyncio
 import logging
 import os
 
-from pgbus import Bus, Host, HostSettings, schema
 from examples import handlers
+from pgbus import Bus, Host, HostSettings, schema
 
 
 async def main() -> None:
-    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s', level=logging.INFO)
-    dsn = os.environ['POSTGRES_URL']
+    logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+    dsn = os.environ["POSTGRES_URL"]
     async with await Bus.from_connection_string(dsn) as bus:
         async with bus.connection() as conn:
             await schema.ensure(conn)
@@ -22,5 +23,5 @@ async def main() -> None:
         await host.run_until_signal()
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     asyncio.run(main())

@@ -1,10 +1,12 @@
 """The context object every handler receives."""
+
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import datetime
-from typing import TYPE_CHECKING, Any, AsyncIterator
+from collections.abc import AsyncIterator
+from typing import TYPE_CHECKING, Any
 
 import asyncpg
 
@@ -31,14 +33,16 @@ class HandlerContext:
     new messages then commit together with the handled one.
     """
 
-    def __init__(self,
-                 bus: Bus | None = None,
-                 settings: HostSettings | None = None,
-                 connection: asyncpg.connection.Connection | None = None,
-                 state: Any | None = None,
-                 *,
-                 idle_connection: asyncpg.connection.Connection | None = None,
-                 idle_connection_lock: asyncio.Lock | None = None):
+    def __init__(
+        self,
+        bus: Bus | None = None,
+        settings: HostSettings | None = None,
+        connection: asyncpg.connection.Connection | None = None,
+        state: Any | None = None,
+        *,
+        idle_connection: asyncpg.connection.Connection | None = None,
+        idle_connection_lock: asyncio.Lock | None = None,
+    ):
         self.bus: Bus | None = bus
         self.settings: HostSettings | None = settings
         self.connection = connection
@@ -49,20 +53,22 @@ class HandlerContext:
 
     def __getstate__(self) -> dict:
         # A sub-process gets the settings only: connections, the bus and the state cannot cross the boundary.
-        return {'settings': self.settings}
+        return {"settings": self.settings}
 
     def __setstate__(self, state: dict) -> None:
-        self.__init__(settings=state['settings'])
+        self.__init__(settings=state["settings"])
 
     def _require_bus(self) -> Bus:
         if self.bus is None:
-            raise RuntimeError('This context has no bus (sub-process handlers get none); '
-                               'create a Bus inside the handler instead.')
+            raise RuntimeError(
+                "This context has no bus (sub-process handlers get none); create a Bus inside the handler instead."
+            )
         return self.bus
 
     @contextlib.asynccontextmanager
-    async def _connection_for(self, conn: asyncpg.connection.Connection | None
-                              ) -> AsyncIterator[asyncpg.connection.Connection | None]:
+    async def _connection_for(
+        self, conn: asyncpg.connection.Connection | None
+    ) -> AsyncIterator[asyncpg.connection.Connection | None]:
         if conn is not None:
             yield conn
         elif self.connection is not None:
@@ -73,33 +79,53 @@ class HandlerContext:
         else:
             yield None  # the bus borrows a pool connection
 
-    async def send(self, queue_name: str, message_type: str, payload: str, priority: int = 0,
-                   correlation_key: str | None = None,
-                   conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def send(
+        self,
+        queue_name: str,
+        message_type: str,
+        payload: str,
+        priority: int = 0,
+        correlation_key: str | None = None,
+        conn: asyncpg.connection.Connection | None = None,
+    ) -> bool:
         """bus.send() on the worker's connection unless `conn` is given."""
         bus = self._require_bus()
         async with self._connection_for(conn) as c:
-            return await bus.send(queue_name=queue_name, message_type=message_type, payload=payload,
-                                  priority=priority, correlation_key=correlation_key, conn=c)
+            return await bus.send(
+                queue_name=queue_name,
+                message_type=message_type,
+                payload=payload,
+                priority=priority,
+                correlation_key=correlation_key,
+                conn=c,
+            )
 
-    async def publish(self, topic_name: str, payload: str, priority: int = 0,
-                      correlation_key: str | None = None,
-                      conn: asyncpg.connection.Connection | None = None) -> int:
+    async def publish(
+        self,
+        topic_name: str,
+        payload: str,
+        priority: int = 0,
+        correlation_key: str | None = None,
+        conn: asyncpg.connection.Connection | None = None,
+    ) -> int:
         """bus.publish() on the worker's connection unless `conn` is given."""
         bus = self._require_bus()
         async with self._connection_for(conn) as c:
-            return await bus.publish(topic_name=topic_name, payload=payload, priority=priority,
-                                     correlation_key=correlation_key, conn=c)
+            return await bus.publish(
+                topic_name=topic_name, payload=payload, priority=priority, correlation_key=correlation_key, conn=c
+            )
 
-    async def defer(self, message: Message, delay: datetime.timedelta | float,
-                    conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def defer(
+        self, message: Message, delay: datetime.timedelta | float, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """bus.defer() on the worker's connection unless `conn` is given."""
         bus = self._require_bus()
         async with self._connection_for(conn) as c:
             return await bus.defer(message=message, delay=delay, conn=c)
 
-    async def schedule(self, message: Message, at: datetime.datetime,
-                       conn: asyncpg.connection.Connection | None = None) -> bool:
+    async def schedule(
+        self, message: Message, at: datetime.datetime, conn: asyncpg.connection.Connection | None = None
+    ) -> bool:
         """bus.schedule() on the worker's connection unless `conn` is given."""
         bus = self._require_bus()
         async with self._connection_for(conn) as c:

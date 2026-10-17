@@ -1,4 +1,5 @@
 """P1-11: seconds-based adaptive polling and timedelta / datetime deferral."""
+
 import asyncio
 import datetime
 import time
@@ -41,7 +42,7 @@ async def test_poll_backs_off_from_one_second_and_resets_when_work_is_found(bus,
         await asyncio.sleep(0.3)  # past the start-up drain
         host._wake = recording_wake  # only the poll loop wakes the queue: nothing is sent yet
         await asyncio.sleep(7.3)
-        gaps = [round(b - a, 1) for a, b in zip(polls, polls[1:])]
+        gaps = [round(b - a, 1) for a, b in zip(polls, polls[1:], strict=False)]
         # The first poll comes 1 s after start, then the waits double up to the 4 s interval.
         assert len(polls) == 3, gaps
         assert abs(polls[1] - polls[0] - 2) < 0.4 and abs(polls[2] - polls[1] - 4) < 0.4, gaps

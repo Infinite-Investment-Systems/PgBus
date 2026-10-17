@@ -1,4 +1,5 @@
 """P0-10: context helpers on the shared connection, pool sizing check, acquire timeout."""
+
 import pytest
 
 from pgbus import Bus, PoolAcquireTimeout

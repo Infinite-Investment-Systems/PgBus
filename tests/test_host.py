@@ -1,4 +1,5 @@
 """Consumer side: Host processing, retries, dead-lettering, subprocess handlers, stop, reconnect."""
+
 import asyncio
 import contextlib
 import logging
@@ -204,6 +205,7 @@ async def test_worker_failure_is_logged_with_the_queue_name(bus, db, prefix, set
     caplog.set_level(logging.ERROR, logger="pgbus.host")
 
     async with running_host(bus, db, [queue], settings) as host:
+
         async def broken_pull(*args, **kwargs):
             raise RuntimeError("pull failed")
 

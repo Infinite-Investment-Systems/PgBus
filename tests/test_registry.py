@@ -1,4 +1,5 @@
 """P0-3: handlers are registered in code; pgbus.registration keeps routing metadata only."""
+
 import asyncio
 import logging
 
@@ -11,8 +12,13 @@ from tests.conftest import count, listener_pid, new_host, register, registration
 
 
 async def test_registration_table_has_no_handler_column(db):
-    columns = {r["column_name"] for r in await db.fetch(
-        "SELECT column_name FROM information_schema.columns WHERE table_schema = 'pgbus' AND table_name = 'registration'")}
+    columns = {
+        r["column_name"]
+        for r in await db.fetch(
+            "SELECT column_name FROM information_schema.columns"
+            " WHERE table_schema = 'pgbus' AND table_name = 'registration'"
+        )
+    }
     assert "handler_function" not in columns
     assert {"max_attempts", "backoff_base_seconds", "backoff_factor", "max_backoff_seconds"} <= columns
 
@@ -40,18 +46,33 @@ async def test_decorator_registers_and_the_host_runs_the_handler(bus, db, prefix
 
 async def test_sync_stores_routing_metadata_and_bumps_updated_at(bus, db, prefix):
     queue = prefix + "meta"
-    await register(bus, registration(queue, "ok_handler", topic_name=prefix + "topic", keep_log=False,
-                                     retry_policy=RetryPolicy(max_attempts=7, backoff_base_seconds=0.5)))
+    await register(
+        bus,
+        registration(
+            queue,
+            "ok_handler",
+            topic_name=prefix + "topic",
+            keep_log=False,
+            retry_policy=RetryPolicy(max_attempts=7, backoff_base_seconds=0.5),
+        ),
+    )
     row = await db.fetchrow("SELECT * FROM pgbus.registration WHERE queue_name = $1", queue)
-    assert (row["topic_name"], row["keep_log"], row["max_attempts"], row["backoff_base_seconds"],
-            row["backoff_factor"]) == (prefix + "topic", False, 7, 0.5, None)
+    assert (
+        row["topic_name"],
+        row["keep_log"],
+        row["max_attempts"],
+        row["backoff_base_seconds"],
+        row["backoff_factor"],
+    ) == (prefix + "topic", False, 7, 0.5, None)
 
     await asyncio.sleep(0.05)
     await new_host(bus).sync_registrations()
     updated = await db.fetchval("SELECT updated_at FROM pgbus.registration WHERE queue_name = $1", queue)
     assert updated > row["updated_at"]
-    assert await db.fetchval("SELECT inserted_at FROM pgbus.registration WHERE queue_name = $1",
-                             queue) == row["inserted_at"]
+    assert (
+        await db.fetchval("SELECT inserted_at FROM pgbus.registration WHERE queue_name = $1", queue)
+        == row["inserted_at"]
+    )
 
 
 async def test_send_to_an_unregistered_pair_raises(bus, prefix):
@@ -65,8 +86,10 @@ async def test_message_type_without_a_handler_is_dead_lettered(bus, db, prefix, 
     queue = prefix + "partial"
     await register(bus, registration(queue, "ok_handler"))
     # Registered by some other process: a row in the table, but no handler in this host.
-    await db.execute("INSERT INTO pgbus.registration(queue_name, message_type, prevent_duplication) "
-                     "VALUES($1, 'orphan', FALSE)", queue)
+    await db.execute(
+        "INSERT INTO pgbus.registration(queue_name, message_type, prevent_duplication) VALUES($1, 'orphan', FALSE)",
+        queue,
+    )
     caplog.set_level(logging.WARNING, logger="pgbus.host")
 
     async with running_host(bus, db, [queue], settings):
@@ -106,8 +129,7 @@ def test_register_validates_its_arguments():
     with pytest.raises(TypeError):
         registry.register("q", "t", not_async)
     with pytest.raises(ValueError, match="leased"):
-        registry.register("q", "t", handlers.sub_ok_handler, run_as_subprocess=True,
-                          execution_mode="transactional")
+        registry.register("q", "t", handlers.sub_ok_handler, run_as_subprocess=True, execution_mode="transactional")
     with pytest.raises(ValueError, match="isolation"):
         registry.register("q", "t", handlers.ok_handler, isolation="thread")
 

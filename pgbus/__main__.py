@@ -1,4 +1,5 @@
 """`python -m pgbus ...`: the same as the `pgbus` command (see pgbus.cli)."""
+
 import sys
 
 from pgbus.cli import main

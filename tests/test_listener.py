@@ -1,4 +1,5 @@
 """NotificationListener details that need no running host."""
+
 import asyncio
 
 from pgbus.listener import NotificationListener

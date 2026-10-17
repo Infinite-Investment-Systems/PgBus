@@ -1,14 +1,13 @@
 """Data models: messages, registrations and host settings."""
+
 from __future__ import annotations
 
 import datetime
 import uuid
-
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
-from typing_extensions import Annotated
 
 
 class Message(BaseModel):
@@ -16,6 +15,7 @@ class Message(BaseModel):
 
     `attempts` is the number of this attempt (1 for the first) when a handler receives the message.
     """
+
     key: uuid.UUID | None = None
     queue_name: Annotated[str | None, StringConstraints(max_length=60, strip_whitespace=True)] = None
     message_type: Annotated[str | None, StringConstraints(max_length=128, strip_whitespace=True)] = None
@@ -33,6 +33,7 @@ class Registration(BaseModel):
 
     The retry columns are None when the host's defaults apply.
     """
+
     id: int | None = None
     queue_name: str
     message_type: str
@@ -94,5 +95,4 @@ class HostSettings(BaseSettings):
     metrics_sample_interval_seconds: float | None = Field(default=None, gt=0)
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.
-    model_config = SettingsConfigDict(env_prefix="PGBUS_",
-                                      case_sensitive=False)
+    model_config = SettingsConfigDict(env_prefix="PGBUS_", case_sensitive=False)

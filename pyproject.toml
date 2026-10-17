@@ -42,6 +42,7 @@ dev = [
     "prometheus-client>=0.17",
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
+    "ruff>=0.15",
 ]
 
 [project.scripts]
@@ -65,3 +66,17 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["pgbus/schema/*.sql"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pgbus", "tests", "examples"]
+
+[tool.ruff.format]
+exclude = ["*.md"]

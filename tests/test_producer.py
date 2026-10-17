@@ -1,4 +1,5 @@
 """Producer side: send, publish, defer, duplicate prevention, pool usage."""
+
 import datetime
 
 import pytest
@@ -21,14 +22,15 @@ async def test_send_inserts_a_message(bus, db, prefix):
 async def test_publish_fans_out_to_every_queue_on_the_topic(bus, db, prefix):
     topic = prefix + "topic"
     q1, q2 = prefix + "pub1", prefix + "pub2"
-    await register(bus,
-                   registration(q1, "ok_handler", topic_name=topic),
-                   registration(q2, "ok_handler", topic_name=topic))
+    await register(
+        bus, registration(q1, "ok_handler", topic_name=topic), registration(q2, "ok_handler", topic_name=topic)
+    )
 
     await bus.publish(topic, payload="event")
 
     rows = await db.fetch(
-        "SELECT queue_name FROM pgbus.message WHERE queue_name LIKE $1 ORDER BY queue_name", prefix + "%")
+        "SELECT queue_name FROM pgbus.message WHERE queue_name LIKE $1 ORDER BY queue_name", prefix + "%"
+    )
     assert [r["queue_name"] for r in rows] == [q1, q2]
 
 
@@ -36,12 +38,14 @@ async def test_defer_schedules_in_the_future(bus, db, prefix):
     queue = prefix + "defer"
     await register(bus, registration(queue, "ok_handler"))
 
-    assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"),
-                           datetime.timedelta(minutes=5))
+    assert await bus.defer(
+        Message(queue_name=queue, message_type="msg", payload="later"), datetime.timedelta(minutes=5)
+    )
     assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="sooner"), 90.5)
 
-    delays = dict(await db.fetch(
-        "SELECT payload, scheduled_at - now() FROM pgbus.message WHERE queue_name = $1", queue))
+    delays = dict(
+        await db.fetch("SELECT payload, scheduled_at - now() FROM pgbus.message WHERE queue_name = $1", queue)
+    )
     assert datetime.timedelta(minutes=4) < delays["later"] <= datetime.timedelta(minutes=5)
     assert datetime.timedelta(seconds=85) < delays["sooner"] <= datetime.timedelta(seconds=90.5)
 

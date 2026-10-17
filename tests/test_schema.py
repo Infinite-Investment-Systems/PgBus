@@ -1,4 +1,5 @@
 """Schema v2, the version check and the v1-to-v2 migration (P0-6, P1-5, P1-6, P1-7, section 7.2)."""
+
 import asyncio
 import datetime
 import hashlib
@@ -53,9 +54,13 @@ async def test_schema_is_version_2(db):
 
 
 async def test_message_table_shape(db):
-    types = {r["column_name"]: r["data_type"] for r in await db.fetch(
-        """SELECT column_name, data_type FROM information_schema.columns
-           WHERE table_schema = 'pgbus' AND table_name = 'message'""")}
+    types = {
+        r["column_name"]: r["data_type"]
+        for r in await db.fetch(
+            """SELECT column_name, data_type FROM information_schema.columns
+           WHERE table_schema = 'pgbus' AND table_name = 'message'"""
+        )
+    }
     assert types["key"] == "uuid"
     assert types["payload_hash"] == "bytea"
     assert types["attempts"] == "integer"
@@ -64,12 +69,21 @@ async def test_message_table_shape(db):
     assert "dequeued_at" not in types and "headers" not in types
 
     options = await db.fetchval("SELECT reloptions FROM pg_class WHERE oid = 'pgbus.message'::regclass")
-    assert set(options) >= {"fillfactor=70", "autovacuum_vacuum_scale_factor=0", "autovacuum_vacuum_threshold=500",
-                            "autovacuum_analyze_scale_factor=0", "autovacuum_analyze_threshold=500",
-                            "autovacuum_vacuum_cost_delay=2"}
+    assert set(options) >= {
+        "fillfactor=70",
+        "autovacuum_vacuum_scale_factor=0",
+        "autovacuum_vacuum_threshold=500",
+        "autovacuum_analyze_scale_factor=0",
+        "autovacuum_analyze_threshold=500",
+        "autovacuum_vacuum_cost_delay=2",
+    }
 
-    indexes = {r["indexname"]: r["indexdef"] for r in await db.fetch(
-        "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'pgbus' AND tablename = 'message'")}
+    indexes = {
+        r["indexname"]: r["indexdef"]
+        for r in await db.fetch(
+            "SELECT indexname, indexdef FROM pg_indexes WHERE schemaname = 'pgbus' AND tablename = 'message'"
+        )
+    }
     assert "(queue_name, priority DESC, key)" in indexes["message_queue_priority_key_idx"]
     assert "(queue_name, scheduled_at)" in indexes["message_queue_scheduled_at_idx"]
     assert "UNIQUE" in indexes["message_dedup_idx"]
@@ -81,7 +95,8 @@ async def test_message_table_shape(db):
 async def test_timestamps_are_timestamptz_everywhere(db):
     naive = await db.fetch(
         """SELECT table_name, column_name FROM information_schema.columns
-           WHERE table_schema = 'pgbus' AND data_type = 'timestamp without time zone'""")
+           WHERE table_schema = 'pgbus' AND data_type = 'timestamp without time zone'"""
+    )
     assert naive == []
 
 
@@ -97,7 +112,9 @@ async def test_dead_letter_keeps_the_message_key(bus, db, prefix, settings):
     row = await db.fetchrow(
         """SELECT d.key, d.attempts, d.last_error, d.first_failed_at, d.enqueued_at, l.id
            FROM pgbus.dead_letter d JOIN pgbus.message_log l ON l.key = d.key
-           WHERE d.queue_name = $1""", queue)
+           WHERE d.queue_name = $1""",
+        queue,
+    )
     assert row["key"] == key
     assert row["attempts"] == 1 and "NoRetry" in row["last_error"]
     assert row["first_failed_at"] is not None and row["enqueued_at"] is not None
@@ -113,13 +130,16 @@ async def test_requeue_dead_letters(bus, db, prefix, settings):
 
     with pytest.raises(ValueError):
         await bus.requeue_dead_letters()
-    keys = [r["key"] for r in await db.fetch(
-        "SELECT key FROM pgbus.dead_letter WHERE queue_name = $1 ORDER BY key", queue)]
+    keys = [
+        r["key"] for r in await db.fetch("SELECT key FROM pgbus.dead_letter WHERE queue_name = $1 ORDER BY key", queue)
+    ]
 
     assert await bus.requeue_dead_letters(keys=[keys[0]]) == 1
     assert await bus.requeue_dead_letters(queue_name=queue, limit=5) == 1
-    rows = await db.fetch("SELECT key, attempts, scheduled_at <= now() AS due FROM pgbus.message "
-                          "WHERE queue_name = $1 ORDER BY key", queue)
+    rows = await db.fetch(
+        "SELECT key, attempts, scheduled_at <= now() AS due FROM pgbus.message WHERE queue_name = $1 ORDER BY key",
+        queue,
+    )
     assert [r["key"] for r in rows] == keys  # the original keys come back
     assert all(r["attempts"] == 0 and r["due"] for r in rows)
     assert await count(db, "dead_letter", queue) == 0
@@ -134,8 +154,9 @@ async def test_parallel_sends_of_one_payload_insert_one_row(bus, db, prefix):
     results = await asyncio.gather(*(bus.send(queue, "msg", payload="same") for _ in range(20)))
 
     assert sorted(results) == [False] * 19 + [True]
-    assert await db.fetchval("SELECT count(*) FROM pgbus.message WHERE queue_name = $1 AND payload = 'same'",
-                             queue) == 1
+    assert (
+        await db.fetchval("SELECT count(*) FROM pgbus.message WHERE queue_name = $1 AND payload = 'same'", queue) == 1
+    )
 
 
 async def test_ensure_creates_the_schema_on_an_empty_database(scratch_dsn):
@@ -182,27 +203,41 @@ async def test_migration_converts_a_populated_version_1_database(scratch_dsn, ma
             """INSERT INTO pgbus.registration(queue_name, message_type, handler_function, prevent_duplication,
                                               keep_log)
                VALUES ('orders', 'created', 'old.module.handler', TRUE, TRUE),
-                      ('orders', 'loose', 'old.module.handler', FALSE, FALSE)""")
+                      ('orders', 'loose', 'old.module.handler', FALSE, FALSE)"""
+        )
         k1, k2, k3, k4 = (str(uuid6.uuid7()) for _ in range(4))
         # Two identical pending rows (the old racy duplicate check let that happen) and one without dedup.
         await conn.execute(
             """INSERT INTO pgbus.message(key, queue_name, message_type, payload, priority, scheduled_at)
                VALUES ($1, 'orders', 'created', 'p1', 0, LOCALTIMESTAMP),
                       ($2, 'orders', 'created', 'p1', 0, LOCALTIMESTAMP),
-                      ($3, 'orders', 'loose', 'p1', 5, LOCALTIMESTAMP + interval '1 hour')""", k1, k2, k3)
+                      ($3, 'orders', 'loose', 'p1', 5, LOCALTIMESTAMP + interval '1 hour')""",
+            k1,
+            k2,
+            k3,
+        )
         await conn.execute(
             """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, error, dequeued_at)
-               VALUES ($1, 'orders', 'created', 'dead', 'Traceback: boom', LOCALTIMESTAMP)""", k4)
+               VALUES ($1, 'orders', 'created', 'dead', 'Traceback: boom', LOCALTIMESTAMP)""",
+            k4,
+        )
         await conn.execute(
             """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, scheduled_at, dequeued_at,
                                              correlation_key)
-               VALUES ($1, 'orders', 'created', 'done', LOCALTIMESTAMP, LOCALTIMESTAMP, 'corr')""", k1)
+               VALUES ($1, 'orders', 'created', 'done', LOCALTIMESTAMP, LOCALTIMESTAMP, 'corr')""",
+            k1,
+        )
         local_now = await conn.fetchval("SELECT LOCALTIMESTAMP")
     finally:
         await conn.close()
 
-    result = subprocess.run([sys.executable, "-m", "pgbus.schema", "migrate", scratch_dsn],
-                            capture_output=True, text=True, timeout=60)
+    result = await asyncio.to_thread(
+        subprocess.run,
+        [sys.executable, "-m", "pgbus.schema", "migrate", scratch_dsn],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
     assert result.returncode == 0, result.stderr
     assert "migrated from version 1 to 2" in result.stdout
 
@@ -219,15 +254,20 @@ async def test_migration_converts_a_populated_version_1_database(scratch_dsn, ma
         assert abs(rows[k1]["scheduled_at"] - session_now) < datetime.timedelta(seconds=5)
         # enqueued_at comes from the UUIDv7 key.
         assert abs(rows[k1]["enqueued_at"] - datetime.datetime.now(datetime.timezone.utc)) < datetime.timedelta(
-            minutes=5)
+            minutes=5
+        )
 
         dead = await conn.fetchrow("SELECT * FROM pgbus.dead_letter")
         assert (str(dead["key"]), dead["last_error"], dead["attempts"]) == (k4, "Traceback: boom", 0)
         log = await conn.fetchrow("SELECT * FROM pgbus.message_log")
         assert str(log["key"]) == k1 and log["id"] == 1 and log["correlation_key"] == "corr"
-        columns = {r["column_name"] for r in await conn.fetch(
-            "SELECT column_name FROM information_schema.columns "
-            "WHERE table_schema = 'pgbus' AND table_name = 'registration'")}
+        columns = {
+            r["column_name"]
+            for r in await conn.fetch(
+                "SELECT column_name FROM information_schema.columns "
+                "WHERE table_schema = 'pgbus' AND table_name = 'registration'"
+            )
+        }
         assert "handler_function" not in columns and "max_attempts" in columns
 
         # The migrated database has the same shape as a freshly created one.
@@ -244,8 +284,11 @@ async def test_migration_converts_a_populated_version_1_database(scratch_dsn, ma
     try:
         assert await bus.send("orders", "created", payload="p1") is False
         assert await bus.send("orders", "created", payload="p2") is True
-        await register(bus, registration("orders", "ok_handler", message_type="created"),
-                       registration("orders", "ok_handler", message_type="loose"))
+        await register(
+            bus,
+            registration("orders", "ok_handler", message_type="created"),
+            registration("orders", "ok_handler", message_type="loose"),
+        )
         async with running_host(bus, db, ["orders"], settings):
             assert await wait_until(lambda: _remaining(bus, 1))
         assert sorted(handlers.CALLS["orders"]) == ["p1", "p1", "p2"]
@@ -262,13 +305,16 @@ async def _shape(conn) -> tuple:
     columns = await conn.fetch(
         """SELECT table_name, column_name, data_type, is_nullable, column_default IS NOT NULL AS has_default
            FROM information_schema.columns WHERE table_schema = 'pgbus'
-           ORDER BY table_name, column_name""")
+           ORDER BY table_name, column_name"""
+    )
     indexes = await conn.fetch(
         """SELECT tablename, regexp_replace(indexdef, 'INDEX \\S+ ON', 'INDEX ON') AS definition
-           FROM pg_indexes WHERE schemaname = 'pgbus' ORDER BY 1, 2""")
+           FROM pg_indexes WHERE schemaname = 'pgbus' ORDER BY 1, 2"""
+    )
     options = await conn.fetch(
         """SELECT relname, reloptions FROM pg_class
-           WHERE relnamespace = 'pgbus'::regnamespace AND relkind = 'r' ORDER BY relname""")
+           WHERE relnamespace = 'pgbus'::regnamespace AND relkind = 'r' ORDER BY relname"""
+    )
     assert len(columns) > 40 and len(indexes) > 10
     return ([tuple(r) for r in columns], [tuple(r) for r in indexes], [tuple(r) for r in options])
 

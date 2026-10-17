@@ -1,4 +1,5 @@
 """Execution modes and retry by rescheduling (P0-6, P1-1, P1-3)."""
+
 import asyncio
 import time
 
@@ -13,15 +14,20 @@ POOL_APP = "PgBus-Pool"
 async def _pool_connections_in_transaction(db) -> int:
     return await db.fetchval(
         """SELECT count(*) FROM pg_stat_activity
-           WHERE application_name = $1 AND state LIKE 'idle in transaction%'""", POOL_APP)
+           WHERE application_name = $1 AND state LIKE 'idle in transaction%'""",
+        POOL_APP,
+    )
 
 
 async def _row_is_unlocked(db, queue) -> bool:
     """True when no other session holds a row lock on the queue's message."""
     async with db.transaction():
-        return await db.fetchval(
-            "SELECT count(*) FROM (SELECT 1 FROM pgbus.message WHERE queue_name = $1 FOR UPDATE NOWAIT) m",
-            queue) == 1
+        return (
+            await db.fetchval(
+                "SELECT count(*) FROM (SELECT 1 FROM pgbus.message WHERE queue_name = $1 FOR UPDATE NOWAIT) m", queue
+            )
+            == 1
+        )
 
 
 async def _started(queue) -> bool:
@@ -29,6 +35,7 @@ async def _started(queue) -> bool:
 
 
 # --- transactional mode -----------------------------------------------------------------------------------------
+
 
 async def test_handler_writes_commit_in_the_same_transaction_as_the_delete(bus, db, prefix, settings):
     """The defining property: the handler's write, the log row and the delete become visible together."""
@@ -42,8 +49,13 @@ async def test_handler_writes_commit_in_the_same_transaction_as_the_delete(bus, 
         async def delete_then_look(message, conn):
             await original_delete(message, conn)
             # Everything is done but the COMMIT: another session sees none of it yet.
-            seen_before_commit.append((await count(db, "public.pgbus_test_side_effect", queue),
-                                       await count(db, "message", queue), await count(db, "message_log", queue)))
+            seen_before_commit.append(
+                (
+                    await count(db, "public.pgbus_test_side_effect", queue),
+                    await count(db, "message", queue),
+                    await count(db, "message_log", queue),
+                )
+            )
 
         host._delete_message = delete_then_look
         await bus.send(queue, "msg", payload="0")
@@ -60,6 +72,7 @@ async def test_handler_writes_roll_back_when_the_delete_fails(bus, db, prefix, s
     await register(bus, registration(queue, "slow_handler"))
 
     async with running_host(bus, db, [queue], settings) as host:
+
         async def failing_delete(message, conn):
             await conn.execute("DELETE FROM pgbus.message WHERE key = $1", message.key)
             raise RuntimeError("the delete failed")
@@ -101,7 +114,9 @@ async def test_handler_writes_roll_back_with_the_message_when_the_worker_dies(bu
 async def _in_transaction_pid(db):
     return await db.fetchval(
         """SELECT pid FROM pg_stat_activity
-           WHERE application_name = $1 AND state LIKE 'idle in transaction%' LIMIT 1""", POOL_APP)
+           WHERE application_name = $1 AND state LIKE 'idle in transaction%' LIMIT 1""",
+        POOL_APP,
+    )
 
 
 async def _gone(db, pid) -> bool:
@@ -111,8 +126,9 @@ async def _gone(db, pid) -> bool:
 async def test_retry_is_rescheduled_without_holding_a_lock(bus, db, prefix, settings):
     """P1-1/P1-3: between attempts the message is rescheduled and nothing holds it, not even a transaction."""
     queue = prefix + "resched"
-    await register(bus, registration(queue, "failing_handler",
-                                     retry_policy=RetryPolicy(max_attempts=2, backoff_base_seconds=3)))
+    await register(
+        bus, registration(queue, "failing_handler", retry_policy=RetryPolicy(max_attempts=2, backoff_base_seconds=3))
+    )
 
     async with running_host(bus, db, [queue], settings):
         sent_at = time.monotonic()
@@ -121,7 +137,9 @@ async def test_retry_is_rescheduled_without_holding_a_lock(bus, db, prefix, sett
 
         row = await db.fetchrow(
             """SELECT scheduled_at > now() + interval '1 second' AS later, first_failed_at, locked_until
-               FROM pgbus.message WHERE queue_name = $1""", queue)
+               FROM pgbus.message WHERE queue_name = $1""",
+            queue,
+        )
         assert row["later"] and row["first_failed_at"] is not None and row["locked_until"] is None
         assert await _row_is_unlocked(db, queue)
         assert await _pool_connections_in_transaction(db) == 0
@@ -147,6 +165,7 @@ async def test_back_off_grows_with_the_factor_up_to_the_cap():
 
 # --- leased mode -------------------------------------------------------------------------------------------------
 
+
 async def test_leased_handler_runs_with_no_transaction_open(bus, db, prefix, settings):
     queue = prefix + "leased"
     await register(bus, registration(queue, "leased_sleep_handler", execution_mode="leased"))
@@ -155,8 +174,9 @@ async def test_leased_handler_runs_with_no_transaction_open(bus, db, prefix, set
         await bus.send(queue, "msg", payload="1.5")
         assert await wait_until(lambda: _started(queue))
 
-        row = await db.fetchrow("SELECT attempts, locked_until > now() AS leased FROM pgbus.message "
-                                "WHERE queue_name = $1", queue)
+        row = await db.fetchrow(
+            "SELECT attempts, locked_until > now() AS leased FROM pgbus.message WHERE queue_name = $1", queue
+        )
         assert (row["attempts"], row["leased"]) == (1, True)
         assert await _row_is_unlocked(db, queue)
         assert await _pool_connections_in_transaction(db) == 0
@@ -174,8 +194,10 @@ async def test_expired_lease_makes_the_message_visible_again(bus, db, prefix, se
     await register(bus, registration(queue, "ok_handler", execution_mode="leased"))
     await bus.send(queue, "msg", payload="orphaned")
     # A claim by a host that died a moment ago: one attempt started, lease valid for two more seconds.
-    await db.execute("UPDATE pgbus.message SET attempts = 1, locked_until = now() + interval '2 seconds' "
-                     "WHERE queue_name = $1", queue)
+    await db.execute(
+        "UPDATE pgbus.message SET attempts = 1, locked_until = now() + interval '2 seconds' WHERE queue_name = $1",
+        queue,
+    )
 
     async with running_host(bus, db, [queue], settings):
         await asyncio.sleep(1)
@@ -185,8 +207,12 @@ async def test_expired_lease_makes_the_message_visible_again(bus, db, prefix, se
         assert await wait_until(lambda: count(db, "message_log", queue, expected=2))
 
     assert sorted(handlers.CALLS[queue]) == ["orphaned", "wake-up"]
-    assert await db.fetchval("SELECT attempts FROM pgbus.message_log WHERE queue_name = $1 AND payload = 'orphaned'",
-                             queue) == 2
+    assert (
+        await db.fetchval(
+            "SELECT attempts FROM pgbus.message_log WHERE queue_name = $1 AND payload = 'orphaned'", queue
+        )
+        == 2
+    )
 
 
 async def test_message_whose_leases_keep_expiring_is_dead_lettered_without_running(bus, db, prefix, settings):
@@ -194,8 +220,11 @@ async def test_message_whose_leases_keep_expiring_is_dead_lettered_without_runni
     queue = prefix + "crashloop"
     await register(bus, registration(queue, "ok_handler", execution_mode="leased"))
     await bus.send(queue, "msg", payload="poison")
-    await db.execute("UPDATE pgbus.message SET attempts = $2, locked_until = now() - interval '1 second' "
-                     "WHERE queue_name = $1", queue, settings.max_attempts)
+    await db.execute(
+        "UPDATE pgbus.message SET attempts = $2, locked_until = now() - interval '1 second' WHERE queue_name = $1",
+        queue,
+        settings.max_attempts,
+    )
 
     async with running_host(bus, db, [queue], settings):
         assert await wait_until(lambda: count(db, "dead_letter", queue))

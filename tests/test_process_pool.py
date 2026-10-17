@@ -1,5 +1,4 @@
 """P1-8: sub-process handlers run in a persistent, recycled pool of worker processes."""
-import asyncio
 
 import pytest
 
@@ -21,7 +20,7 @@ def pool_settings(**kwargs) -> HostSettings:
 async def _process_in_order(bus, db, queue, marker, n):
     for i in range(n):
         await bus.send(queue, "msg", payload=str(marker))
-        assert await wait_until(lambda: count(db, "message_log", queue, expected=i + 1), timeout=60)
+        assert await wait_until(lambda expected=i + 1: count(db, "message_log", queue, expected=expected), timeout=60)
 
 
 async def test_worker_is_reused_until_max_tasks_per_child_then_recycled(bus, db, prefix, tmp_path):
@@ -74,8 +73,11 @@ async def test_worker_above_the_rss_limit_is_recycled_after_its_task(bus, db, pr
 async def test_timed_out_worker_is_killed_and_replaced(bus, db, prefix, tmp_path):
     slow, fast = prefix + "slowsub", prefix + "fastsub"
     ticks, marker = tmp_path / "ticks.txt", tmp_path / "pids.txt"
-    await register(bus, registration(slow, "sub_tick_handler", run_as_subprocess=True),
-                   registration(fast, "sub_pid_handler", run_as_subprocess=True))
+    await register(
+        bus,
+        registration(slow, "sub_tick_handler", run_as_subprocess=True),
+        registration(fast, "sub_pid_handler", run_as_subprocess=True),
+    )
     settings = pool_settings(handler_timeout_seconds=5)
 
     async with running_host(bus, db, [slow, fast], settings):

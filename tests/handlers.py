@@ -1,11 +1,11 @@
 """Handlers used by the integration tests. They are registered by dotted path (tests.handlers.<name>)."""
+
 import asyncio
 import collections
 import logging
 import os
 
-from pgbus import HandlerContext
-from pgbus import Message, NoRetry
+from pgbus import HandlerContext, Message, NoRetry
 
 # In-process calls, keyed by queue name: list of payloads in the order they were handled.
 CALLS: "collections.defaultdict[str, list[str]]" = collections.defaultdict(list)
@@ -94,10 +94,13 @@ PEAK: "collections.Counter[str]" = collections.Counter()
 async def _write_side_effect(context: HandlerContext, message: Message) -> None:
     await context.connection.execute(
         "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",
-        message.queue_name, message.payload)
+        message.queue_name,
+        message.payload,
+    )
 
 
 # Subprocess handlers cannot share memory with the test, so they append a line to the file named by the payload.
+
 
 def _touch(path: str, line: str) -> None:
     with open(path, "a", encoding="utf-8") as f:
