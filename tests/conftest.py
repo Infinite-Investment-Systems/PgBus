@@ -10,7 +10,8 @@ import asyncpg
 import pytest
 from dotenv import find_dotenv, load_dotenv
 
-from pgbus import Bus, Host, HostSettings, Registration, schema
+from pgbus import Bus, Host, HostSettings, schema
+from pgbus.registry import Registry
 from tests import handlers
 
 load_dotenv(find_dotenv())
@@ -78,17 +79,33 @@ def settings():
     return HostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
 
 
-def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> Registration:
+# The handlers of the running test; every host the test creates uses this registry.
+REGISTRY = Registry()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_registry():
+    global REGISTRY
+    REGISTRY = Registry()
+    yield
+
+
+def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> dict:
+    """Arguments for Registry.register(): `handler` names a function in tests.handlers."""
     kwargs.setdefault("keep_log", True)
     kwargs.setdefault("prevent_duplication", False)
-    return Registration(queue_name=queue, message_type=message_type,
-                             handler_function=f"tests.handlers.{handler}", **kwargs)
+    return dict(queue_name=queue, message_type=message_type, handler=getattr(handlers, handler), **kwargs)
 
 
-async def register(bus: Bus, *regs: Registration) -> None:
-    host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
+async def register(bus: Bus, *regs: dict) -> None:
+    """Register the handlers in the test's registry and write their routing metadata to the database."""
     for reg in regs:
-        await host.register(reg)
+        REGISTRY.register(**reg)
+    await new_host(bus).sync_registrations()
+
+
+def new_host(bus: Bus, settings: HostSettings | None = None) -> Host:
+    return Host(bus, POSTGRES_URL, settings, registry=REGISTRY)
 
 
 async def count(db: asyncpg.Connection, table: str, queue: str, expected: int | None = None) -> int | bool:
@@ -118,7 +135,7 @@ async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
 @contextlib.asynccontextmanager
 async def running_host(bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings):
     """Run Host.start() in the background until its listener connection is up."""
-    host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+    host = new_host(bus, settings)
     task = await start_host(host, db, queues)
     try:
         yield host

@@ -14,20 +14,25 @@ if TYPE_CHECKING:
 class HandlerContext:
     """What a handler gets besides its message.
 
-    In-process handlers get the host's bus and the worker's connection (`shared_pg_connection`), whose
-    transaction also dequeues the message. Sub-process handlers get neither (they cannot be pickled), so their
-    work is not part of that transaction.
+    Attributes:
+        bus: The host's Bus (None in a sub-process).
+        settings: The host's HostSettings.
+        connection: In transactional mode, the worker's connection, whose open transaction also dequeues the
+            message: writes made through it commit or roll back together with the message. None in leased
+            mode and in a sub-process, where no transaction is held while the handler runs.
+        state: The object passed to Host(state=...), for sharing application objects with in-process
+            handlers (None in a sub-process).
     """
 
     def __init__(self,
                  bus: Bus | None = None,
-                 setting: HostSettings | None = None,
-                 shared_pg_connection: asyncpg.connection.Connection | None = None,
-                 context_object_in_proc: Any | None = None):
+                 settings: HostSettings | None = None,
+                 connection: asyncpg.connection.Connection | None = None,
+                 state: Any | None = None):
         self.bus: Bus | None = bus
-        self.setting: HostSettings | None = setting
-        self.shared_pg_connection = shared_pg_connection
-        self.context_object_in_proc = context_object_in_proc
+        self.settings: HostSettings | None = settings
+        self.connection = connection
+        self.state = state
 
     def _require_bus(self) -> Bus:
         if self.bus is None:
@@ -45,7 +50,7 @@ class HandlerContext:
         """
         return await self._require_bus().send(queue_name=queue_name, message_type=message_type, payload=payload,
                                               priority=priority, correlation_key=correlation_key,
-                                              conn=conn or self.shared_pg_connection)
+                                              conn=conn or self.connection)
 
     async def publish(self, topic_name: str, payload: str, priority: int = 0,
                       correlation_key: str | None = None,
@@ -53,10 +58,10 @@ class HandlerContext:
         """bus.publish() on the shared connection unless `conn` is given."""
         await self._require_bus().publish(topic_name=topic_name, payload=payload, priority=priority,
                                           correlation_key=correlation_key,
-                                          conn=conn or self.shared_pg_connection)
+                                          conn=conn or self.connection)
 
     async def defer(self, message: Message, minutes_in_future: int,
                     conn: asyncpg.connection.Connection | None = None) -> bool:
         """bus.defer() on the shared connection unless `conn` is given."""
         return await self._require_bus().defer(message=message, minutes_in_future=minutes_in_future,
-                                               conn=conn or self.shared_pg_connection)
+                                               conn=conn or self.connection)

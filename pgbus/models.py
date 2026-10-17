@@ -21,19 +21,25 @@ class Message(BaseModel):
 
 
 class Registration(BaseModel):
-    """A row of pgbus.registration: which queue receives which message type, from which topic."""
+    """A row of pgbus.registration: routing metadata only (the handler itself lives in the host's Registry).
+
+    The retry columns are None when the host's defaults apply.
+    """
     id: int | None = None
     queue_name: str
     message_type: str
     topic_name: str | None = None
     description: str | None = None
-    handler_function: str
-    run_as_subprocess: bool = Field(default=False)
-    is_active: bool = Field(default=True)
-    prevent_duplication: bool = Field(default=True)
+    run_as_subprocess: bool = False
+    is_active: bool = True
+    prevent_duplication: bool = True
+    keep_log: bool = False
+    max_attempts: int | None = None
+    backoff_base_seconds: float | None = None
+    backoff_factor: float | None = None
+    max_backoff_seconds: float | None = None
     inserted_at: datetime.datetime | None = None
     updated_at: datetime.datetime | None = None
-    keep_log: bool = Field(default=False)
 
 
 class HostSettings(BaseSettings):

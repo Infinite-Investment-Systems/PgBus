@@ -3,8 +3,6 @@ import multiprocessing
 import logging.handlers
 import platform
 import traceback
-# noinspection PyProtectedMember
-from pydoc import locate
 import asyncio
 from pgbus.context import HandlerContext
 from pgbus.exceptions import NoRetry, SubProcessHandlerError
@@ -34,8 +32,7 @@ class SubProcessRunner:
     async def run(self,
                   context: HandlerContext,
                   message: Message,
-                  handler_function: str
-                  ):
+                  handler):
         with multiprocessing.Manager() as mp_manager:
             logger_queue = mp_manager.Queue()
             result_queue = mp_manager.Queue()
@@ -50,7 +47,7 @@ class SubProcessRunner:
             process = multiprocessing.Process(target=self._process_message,
                                               args=(context,
                                                     message,
-                                                    handler_function,
+                                                    handler,
                                                     logger_queue,
                                                     result_queue,
                                                     logging.getLogger().getEffectiveLevel()))
@@ -112,7 +109,7 @@ class SubProcessRunner:
     @staticmethod
     def _process_message(context: HandlerContext,
                          message: Message,
-                         handler_function: str,
+                         handler,
                          logger_queue: multiprocessing.Queue,
                          result_queue: multiprocessing.Queue,
                          log_level: int = logging.WARNING):
@@ -122,14 +119,13 @@ class SubProcessRunner:
             root = logging.getLogger()
             root.addHandler(h)
             root.setLevel(log_level)
-            logger.debug('Running %s in a sub-process', handler_function)
-            processor = locate(handler_function)
+            logger.debug('Running %s in a sub-process', handler.__qualname__)
             # noinspection PyCallingNonCallable
             if platform.system() == 'Windows':
                 asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
             # noinspection PyCallingNonCallable
-            asyncio.run(main=processor(context=context, message=message))
-            logger.debug('%s finished successfully', handler_function)
+            asyncio.run(handler(context, message))
+            logger.debug('%s finished successfully', handler.__qualname__)
             result_queue.put(SubProcessResult(success=True))
 
         except Exception as ex:

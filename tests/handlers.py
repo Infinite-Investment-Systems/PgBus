@@ -26,7 +26,7 @@ async def no_retry_handler(context: HandlerContext, message: Message) -> None:
 
 async def db_error_handler(context: HandlerContext, message: Message) -> None:
     CALLS[message.queue_name].append(message.payload)
-    await context.shared_pg_connection.execute("SELECT 1/0")
+    await context.connection.execute("SELECT 1/0")
 
 
 async def write_then_fail_handler(context: HandlerContext, message: Message) -> None:
@@ -48,7 +48,7 @@ async def swallowed_db_error_handler(context: HandlerContext, message: Message) 
     """Catches a database error and returns normally, leaving the transaction aborted."""
     CALLS[message.queue_name].append(message.payload)
     try:
-        await context.shared_pg_connection.execute("SELECT 1/0")
+        await context.connection.execute("SELECT 1/0")
     except Exception:
         pass
 
@@ -65,7 +65,7 @@ async def db_hang_handler(context: HandlerContext, message: Message) -> None:
     """Writes a row, then blocks in a long query on the shared connection."""
     CALLS[message.queue_name].append(message.payload)
     await _write_side_effect(context, message)
-    await context.shared_pg_connection.execute("SELECT pg_sleep(60)")
+    await context.connection.execute("SELECT pg_sleep(60)")
 
 
 async def forward_handler(context: HandlerContext, message: Message) -> None:
@@ -91,7 +91,7 @@ PEAK: "collections.Counter[str]" = collections.Counter()
 
 
 async def _write_side_effect(context: HandlerContext, message: Message) -> None:
-    await context.shared_pg_connection.execute(
+    await context.connection.execute(
         "INSERT INTO public.pgbus_test_side_effect(queue_name, payload) VALUES($1, $2)",
         message.queue_name, message.payload)
 

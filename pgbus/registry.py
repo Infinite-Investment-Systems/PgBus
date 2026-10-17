@@ -1,0 +1,192 @@
+"""The code-side handler registry.
+
+Handlers live in the host process, never in the database: pgbus.registration only stores routing metadata
+(queue, message type, topic, flags, retry policy), so nobody with write access to that table can make a host
+run arbitrary code.
+"""
+from __future__ import annotations
+
+import dataclasses
+import inspect
+import sys
+from typing import Awaitable, Callable, Iterator, Literal
+
+from pgbus.context import HandlerContext
+from pgbus.models import Message, Registration
+
+Handler = Callable[[HandlerContext, Message], Awaitable[None]]
+Isolation = Literal["inproc", "pool", "fresh"]
+ExecutionMode = Literal["transactional", "leased"]
+
+ISOLATIONS = ("inproc", "pool", "fresh")
+EXECUTION_MODES = ("transactional", "leased")
+
+
+@dataclasses.dataclass(frozen=True)
+class RetryPolicy:
+    """How often a failing message is attempted and how long to wait in between.
+
+    The wait after failed attempt n (1-based) is min(backoff_base_seconds * backoff_factor ** (n - 1),
+    max_backoff_seconds). A field left at None takes the host's default (HostSettings).
+    """
+    max_attempts: int | None = None
+    backoff_base_seconds: float | None = None
+    backoff_factor: float | None = None
+    max_backoff_seconds: float | None = None
+
+    def __post_init__(self):
+        if self.max_attempts is not None and self.max_attempts < 1:
+            raise ValueError('max_attempts must be at least 1')
+        for name in ('backoff_base_seconds', 'max_backoff_seconds'):
+            value = getattr(self, name)
+            if value is not None and value < 0:
+                raise ValueError(f'{name} must not be negative')
+        if self.backoff_factor is not None and self.backoff_factor < 1:
+            raise ValueError('backoff_factor must be at least 1')
+
+
+@dataclasses.dataclass
+class HandlerRegistration:
+    """A handler bound to a (queue_name, message_type) pair, with the routing metadata stored in the database."""
+    registration: Registration
+    handler: Handler
+    isolation: Isolation
+    execution_mode: ExecutionMode
+    lease_seconds: float | None = None
+
+    @property
+    def queue_name(self) -> str:
+        return self.registration.queue_name
+
+    @property
+    def message_type(self) -> str:
+        return self.registration.message_type
+
+    @property
+    def run_as_subprocess(self) -> bool:
+        return self.isolation != "inproc"
+
+    @property
+    def retry_policy(self) -> RetryPolicy:
+        r = self.registration
+        return RetryPolicy(r.max_attempts, r.backoff_base_seconds, r.backoff_factor, r.max_backoff_seconds)
+
+
+class Registry:
+    """Maps (queue_name, message_type) to a handler.
+
+    Register with `registry.register(...)` or the `@registry.handler(...)` decorator, then pass the registry
+    to Host (or register on `host.register(...)` directly, which uses the host's own registry).
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[tuple[str, str], HandlerRegistration] = {}
+
+    def register(self,
+                 queue_name: str,
+                 message_type: str,
+                 handler: Handler,
+                 *,
+                 topic_name: str | None = None,
+                 run_as_subprocess: bool = False,
+                 prevent_duplication: bool = True,
+                 keep_log: bool = False,
+                 retry_policy: RetryPolicy | None = None,
+                 isolation: Isolation = "inproc",
+                 execution_mode: ExecutionMode | None = None,
+                 lease_seconds: float | None = None,
+                 description: str | None = None) -> HandlerRegistration:
+        """Register `handler` for `message_type` messages on `queue_name`.
+
+        Args:
+            handler: `async def handler(context: HandlerContext, message: Message) -> None`.
+            topic_name: Subscribe the queue to this topic, so Bus.publish(topic_name, ...) reaches it.
+            run_as_subprocess: Shorthand for isolation="pool".
+            prevent_duplication: Drop a send whose payload is already queued for the same queue and type.
+            keep_log: Write a pgbus.message_log row for every processed or dead-lettered message.
+            retry_policy: Attempts and back-off; unset fields take the host's defaults.
+            isolation: "inproc" (default) runs the handler in the host process; "pool" in a recycled worker
+                process; "fresh" in a new process per message.
+            execution_mode: "transactional" (the default in-process) runs the handler inside the transaction
+                that dequeues the message; "leased" (required, and the default, for sub-process handlers)
+                claims the message with a lease and runs the handler with no transaction open.
+            lease_seconds: Lease length for leased mode; None takes HostSettings.lease_seconds.
+            description: Free text stored in pgbus.registration.
+        """
+        if not queue_name or len(queue_name) > 60:
+            raise ValueError('queue_name must be 1 to 60 characters long')
+        if not message_type or len(message_type) > 128:
+            raise ValueError('message_type must be 1 to 128 characters long')
+        if topic_name is not None and len(topic_name) > 60:
+            raise ValueError('topic_name must be at most 60 characters long')
+        if isolation not in ISOLATIONS:
+            raise ValueError(f'isolation must be one of {ISOLATIONS}, not {isolation!r}')
+        if run_as_subprocess and isolation == "inproc":
+            isolation = "pool"
+        in_subprocess = isolation != "inproc"
+        if execution_mode is None:
+            execution_mode = "leased" if in_subprocess else "transactional"
+        if execution_mode not in EXECUTION_MODES:
+            raise ValueError(f'execution_mode must be one of {EXECUTION_MODES}, not {execution_mode!r}')
+        if in_subprocess and execution_mode != "leased":
+            raise ValueError('Sub-process handlers always run in leased mode: they cannot share the transaction')
+        if lease_seconds is not None and lease_seconds <= 0:
+            raise ValueError('lease_seconds must be positive')
+        if not inspect.iscoroutinefunction(handler):
+            raise TypeError(f'{handler!r} is not an async function; '
+                            f'handlers are `async def handler(context, message)`')
+
+        key = (queue_name, message_type)
+        if key in self._entries:
+            raise ValueError(f'{message_type}@{queue_name} already has a handler')
+        policy = retry_policy or RetryPolicy()
+        entry = HandlerRegistration(
+            registration=Registration(queue_name=queue_name, message_type=message_type, topic_name=topic_name,
+                                      description=description, run_as_subprocess=in_subprocess,
+                                      prevent_duplication=prevent_duplication, keep_log=keep_log,
+                                      max_attempts=policy.max_attempts,
+                                      backoff_base_seconds=policy.backoff_base_seconds,
+                                      backoff_factor=policy.backoff_factor,
+                                      max_backoff_seconds=policy.max_backoff_seconds),
+            handler=handler, isolation=isolation, execution_mode=execution_mode, lease_seconds=lease_seconds)
+        self._entries[key] = entry
+        return entry
+
+    def handler(self, queue_name: str, message_type: str, **options) -> Callable[[Handler], Handler]:
+        """Decorator form of register(): `@registry.handler("queue", "type", keep_log=True)`."""
+        def decorate(fn: Handler) -> Handler:
+            self.register(queue_name, message_type, fn, **options)
+            return fn
+        return decorate
+
+    def get(self, queue_name: str, message_type: str) -> HandlerRegistration | None:
+        return self._entries.get((queue_name, message_type))
+
+    def queues(self) -> list[str]:
+        """Queue names in registration order, without duplicates."""
+        return list(dict.fromkeys(q for q, _ in self._entries))
+
+    def for_queue(self, queue_name: str) -> list[HandlerRegistration]:
+        return [e for (q, _), e in self._entries.items() if q == queue_name]
+
+    def __iter__(self) -> Iterator[HandlerRegistration]:
+        return iter(list(self._entries.values()))
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def validate(self) -> None:
+        """Check what can only be checked once the handler modules are fully imported (Host.start calls it)."""
+        for entry in self:
+            if entry.run_as_subprocess:
+                _check_importable(entry.handler)
+
+
+def _check_importable(handler: Handler) -> None:
+    # The child process finds the handler by module and qualified name (pickle), so it must be reachable there.
+    target = sys.modules.get(handler.__module__)
+    for part in handler.__qualname__.split('.'):
+        target = getattr(target, part, None)
+    if target is not handler:
+        raise TypeError(f'Sub-process handler {handler.__qualname__} must be a module-level function, '
+                        f'importable as {handler.__module__}.{handler.__qualname__}')

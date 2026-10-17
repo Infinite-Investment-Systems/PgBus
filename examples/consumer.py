@@ -1,33 +1,26 @@
-import logging
+"""Run a host for the example queues: `python -m examples.consumer` with POSTGRES_URL set."""
 import asyncio
-import platform
-import coloredlogs
+import logging
 import os
-from dotenv import load_dotenv
-from pgbus import Bus
-from pgbus import Host, HostSettings, Registration
-from pgbus import Message
+
+from pgbus import Bus, Host, HostSettings, schema
+from examples import handlers
 
 
-async def main():
-    load_dotenv()
-    logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.INFO)
-    _logger = logging.getLogger('infinite')
-    _logger.setLevel(logging.INFO)
-    coloredlogs.install(level='DEBUG', logger=_logger)
-    conn_str = os.getenv('POSTGRES_URL')
-    pg_bus = await Bus.from_connection_string(conn_str)
-    settings = HostSettings(retry_count=3, retry_wait_time=3, max_workers_per_queue=3)
-    bus_host = Host(
-        bus=pg_bus,
-        connection_string_bypassed_pgbouncer=conn_str,
-        setting=settings,
-        logger=_logger)
+async def main() -> None:
+    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s', level=logging.INFO)
+    dsn = os.environ['POSTGRES_URL']
+    async with await Bus.from_connection_string(dsn) as bus:
+        async with bus.connection() as conn:
+            await schema.ensure(conn)
+        host = Host(bus, dsn, HostSettings(max_workers_per_queue=2))
+        host.register("example", "print", handlers.print_handler, keep_log=True)
+        host.register("example", "sleep", handlers.sleep_handler)
+        host.register("example", "forward", handlers.forward_handler)
+        host.register("example", "fail", handlers.failing_handler)
+        # Runs until SIGINT/SIGTERM (Ctrl+C on Windows), then stops gracefully.
+        await host.run_until_signal()
 
-    await bus_host.start(['test1','test2']) #, 'test2', 'test3'])
 
 if __name__ == '__main__':
-
-    if platform.system() == 'Windows':
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(main())

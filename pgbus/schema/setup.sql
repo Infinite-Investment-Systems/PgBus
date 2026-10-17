@@ -47,13 +47,24 @@ CREATE TABLE IF NOT EXISTS pgbus.registration(
 	,queue_name VARCHAR(60) NOT NULL
 	,message_type VARCHAR(128) NOT NULL
 	,topic_name VARCHAR(60)
-	,handler_function VARCHAR(128) NOT NULL
 	,run_as_subprocess BOOLEAN NOT NULL DEFAULT FALSE
 	,is_active BOOLEAN NOT NULL DEFAULT TRUE
 	,prevent_duplication BOOLEAN NOT NULL DEFAULT TRUE
-	,keep_log BOOLEAN NOT NULL DEFAULT TRUE
+	,keep_log BOOLEAN NOT NULL DEFAULT FALSE
 	,description VARCHAR(128)
+	,max_attempts INT
+	,backoff_base_seconds DOUBLE PRECISION
+	,backoff_factor DOUBLE PRECISION
+	,max_backoff_seconds DOUBLE PRECISION
 	,inserted_at	TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
 	,updated_at	TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT CURRENT_TIMESTAMP
     ,CONSTRAINT registration_queue_name_message_type_key UNIQUE (queue_name, message_type)
    );
+
+-- Handlers are registered in code now; the table keeps routing metadata only.
+ALTER TABLE pgbus.registration DROP COLUMN IF EXISTS handler_function;
+ALTER TABLE pgbus.registration ALTER COLUMN keep_log SET DEFAULT FALSE;
+ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS max_attempts INT;
+ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS backoff_base_seconds DOUBLE PRECISION;
+ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS backoff_factor DOUBLE PRECISION;
+ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS max_backoff_seconds DOUBLE PRECISION;

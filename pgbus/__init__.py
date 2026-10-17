@@ -7,6 +7,7 @@ from pgbus.exceptions import (DuplicateMessage, HandlerTimeout, NoRetry, PgBusEr
                               RegistrationNotFound, SchemaVersionMismatch, SubProcessHandlerError)
 from pgbus.host import Host
 from pgbus.models import HostSettings, Message, Registration
+from pgbus.registry import HandlerRegistration, Registry, RetryPolicy
 
 __all__ = [
     "__version__",
@@ -15,6 +16,9 @@ __all__ = [
     "HostSettings",
     "Message",
     "Registration",
+    "Registry",
+    "HandlerRegistration",
+    "RetryPolicy",
     "HandlerContext",
     "NoRetry",
     "PgBusError",

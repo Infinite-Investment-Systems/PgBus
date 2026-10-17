@@ -1,6 +1,7 @@
 """The consumer side: listen on queues and run handlers."""
-from pgbus.exceptions import HandlerTimeout, NoRetry, RegistrationNotFound
-from pgbus.models import HostSettings, Message, Registration
+from pgbus.exceptions import HandlerTimeout, NoRetry
+from pgbus.models import HostSettings, Message
+from pgbus.registry import Handler, HandlerRegistration, Registry
 import pgbus.listener as pgbus_listener
 from pgbus.process_pool import SubProcessRunner
 from pgbus.context import HandlerContext
@@ -8,9 +9,7 @@ from pgbus.bus import Bus
 from typing import Any
 import logging
 import asyncio
-from importlib import import_module
 import datetime
-import inspect
 import contextlib
 import asyncpg
 import uuid6
@@ -24,28 +23,34 @@ else:
     from asyncio import timeout as _timeout
 
 class Host:
+    """Consumes queues: listens for notifications, pulls messages and runs the registered handlers."""
+
     def __init__(self,
                  bus: Bus,
-                 connection_string_bypassed_pgbouncer: str,
-                 setting: HostSettings | None = None,
-                 context_object_in_proc: Any|None = None,
+                 dsn: str,
+                 settings: HostSettings | None = None,
+                 *,
+                 registry: Registry | None = None,
+                 state: Any | None = None,
                  logger: logging.Logger | None = None):
-
-        self._connection_string = connection_string_bypassed_pgbouncer
-
+        """
+        Args:
+            bus: The Bus whose pool the workers use.
+            dsn: Connection string for the host's LISTEN connection. It must reach Postgres directly or through
+                 a session-mode pooler: LISTEN does not work through PgBouncer's transaction mode.
+            settings: Host settings; HostSettings() when omitted.
+            registry: The handlers; a new empty Registry when omitted (fill it with host.register()).
+            state: Any object, handed to in-process handlers as context.state.
+            logger: Logger for the host; the "pgbus.host" logger when omitted.
+        """
+        self._connection_string = dsn
         self._logger = logger or logging.getLogger(__name__)
-
-        if not setting:
-            self._setting = HostSettings()
-        else:
-            self._setting = setting
-
+        self._setting = settings or HostSettings()
+        self.registry = registry if registry is not None else Registry()
         self._bus = bus
         self._termination_requested = False
-        self._reconnect_delay = 5.0
-        self._listener_map = dict()
         self._puller_tasks = list()
-        self._context_object_in_proc = context_object_in_proc
+        self._state = state
         self._queue_semaphores: dict[str, asyncio.Semaphore] = {}
         # Set by the notification handler, cleared by a worker right before it pulls. A worker that finds the
         # queue empty re-pulls instead of exiting when it is set, so a notification that arrived while every
@@ -54,61 +59,39 @@ class Host:
         self._listener_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
-        self.status: str | None = None
 
-    @staticmethod
-    def import_from_string(path: str):
-        if not path:
-            raise ValueError("Path must not be empty!")
+    @property
+    def settings(self) -> HostSettings:
+        return self._setting
 
-        # if the path is to a module
-        try:
-            module = import_module(path)
-            return module
+    def register(self, queue_name: str, message_type: str, handler: Handler, **options) -> HandlerRegistration:
+        """Register a handler in this host's registry; see Registry.register for the options.
 
-        # if the path is to a attribute of a module (func/class/etc)
-        except ImportError:
-            filepath, attr_name = path.rsplit('.', 1)
-            module = import_module(filepath)
-            if not module or not hasattr(module, attr_name):
-                raise ImportError(f'Cannot import "{attr_name}" from "{filepath}"!')
-            attr = getattr(module, attr_name)
-            return attr
+        The routing metadata reaches pgbus.registration when the host starts, or earlier with
+        `await host.sync_registrations()` (producers validate sends against that table).
+        """
+        return self.registry.register(queue_name, message_type, handler, **options)
 
     def _pool_connection(self):
         return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
 
-    async def _get_registration_for_message(self, message: Message,
-                                            conn: asyncpg.connection.Connection | None = None) -> Registration:
-        map_key = Bus.get_registration_map_key(message.queue_name, message.message_type)
-        if map_key not in self._bus.registration_map:
-            # On the worker's own connection: a worker never needs a second pool connection.
-            await self._bus.build_registration_map(conn)
-            if map_key not in self._bus.registration_map:
-                raise NoRetry(f'The message_type@queue_name "{map_key}" is not registered!')
-        return self._bus.registration_map[map_key]
+    def _entry_for(self, message: Message) -> HandlerRegistration:
+        entry = self.registry.get(message.queue_name, message.message_type)
+        if entry is None:
+            raise NoRetry(f'This host has no handler for {message.message_type}@{message.queue_name}')
+        return entry
 
     async def _process_message(self, message: Message, conn: asyncpg.connection.Connection) -> None:
         self._logger.debug('Processing message %s (%s@%s, correlation key %s)',
                            message.key, message.message_type, message.queue_name, message.correlation_key)
-
-        registration = await self._get_registration_for_message(message, conn)
-
-        if registration.run_as_subprocess:
-            context = HandlerContext(setting=self._setting)
-            sub_processor = SubProcessRunner()
-            await sub_processor.run(context=context,
-                                    message=message,
-                                    handler_function=registration.handler_function)
+        entry = self._entry_for(message)
+        if entry.run_as_subprocess:
+            context = HandlerContext(settings=self._setting)
+            await SubProcessRunner().run(context=context, message=message, handler=entry.handler)
         else:
-            processor = Host.import_from_string(registration.handler_function)
-            context = HandlerContext(setting=self._setting,
-                                          bus=self._bus,
-                                          shared_pg_connection=conn,
-                                          context_object_in_proc=self._context_object_in_proc)
-            # noinspection PyCallingNonCallable
-            await processor(context=context, message=message)
-        self._logger.debug(f'Finished calling {registration.handler_function}.')
+            context = HandlerContext(settings=self._setting, bus=self._bus, connection=conn, state=self._state)
+            await entry.handler(context, message)
+        self._logger.debug('Handled message %s', message.key)
 
     async def stop(self, graceful_timeout: float = 30) -> None:
         """Stop the host and make start() return.
@@ -148,7 +131,7 @@ class Host:
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.stop()
 
-    async def run_until_signal(self, queue_list: list[str], graceful_timeout: float = 30) -> None:
+    async def run_until_signal(self, queue_list: list[str] | None = None, graceful_timeout: float = 30) -> None:
         """Run start(queue_list) until SIGINT or SIGTERM, then stop gracefully.
 
         Where the event loop cannot install signal handlers (Windows), Ctrl+C reaches the program as a
@@ -191,14 +174,9 @@ class Host:
                                   conn: asyncpg.connection.Connection,
                                   error_message: str|None = None):
 
-        registration = await self._get_registration_for_message(message, conn)
-
-        if not registration.keep_log:
+        entry = self.registry.get(message.queue_name, message.message_type)
+        if entry is None or not entry.registration.keep_log:
             return
-        
-
-        
-
         await conn.execute(
             """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, 
                                             priority, correlation_key, scheduled_at, dequeued_at, processed_at, error) 
@@ -290,51 +268,48 @@ class Host:
         self._logger.debug(f'Pulled the following message: {row}')
         return Message.model_construct(**row)
 
-    async def register(self, registration: Registration) -> None:
-
-        proc_func = Host.import_from_string(registration.handler_function)
-        # noinspection PyTypeChecker
-        func_signature = inspect.signature(proc_func)
-        param_dict = dict(func_signature.parameters)
-        if ('context' not in param_dict or
-                'message' not in param_dict or
-                'HandlerContext' not in str(param_dict['context']) or
-                'Message' not in str(param_dict['message'])):
-            raise ValueError(('The handler_function should include an async method with the following parameters: '
-                              'context: PgHandlerContext, message: Message'))
-
+    async def sync_registrations(self) -> None:
+        """Upsert the routing metadata of every registered handler into pgbus.registration."""
         async with self._pool_connection() as conn:
-            await conn.execute(
-                """INSERT INTO pgbus.registration
-                        (queue_name, message_type, topic_name, description, handler_function, 
-                        run_as_subprocess, prevent_duplication, keep_log)
-                    VALUES($1, $2, $3, $4, $5, $6, $7, $8)
-                    ON CONFLICT (queue_name, message_type)
-                    DO UPDATE SET topic_name=$3, description=$4, handler_function=$5,
-                                  run_as_subprocess=$6, prevent_duplication=$7, keep_log=$8""",
-                registration.queue_name,
-                registration.message_type,
-                registration.topic_name,
-                registration.description,
-                registration.handler_function,
-                registration.run_as_subprocess,
-                registration.prevent_duplication,
-                registration.keep_log)
-            self._logger.debug(f'Registration for {registration.queue_name} completed!')
+            async with conn.transaction():
+                for entry in self.registry:
+                    r = entry.registration
+                    await conn.execute(
+                        """INSERT INTO pgbus.registration
+                                (queue_name, message_type, topic_name, description, run_as_subprocess,
+                                 prevent_duplication, keep_log, max_attempts, backoff_base_seconds, backoff_factor,
+                                 max_backoff_seconds)
+                            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                            ON CONFLICT (queue_name, message_type)
+                            DO UPDATE SET topic_name=$3, description=$4, run_as_subprocess=$5,
+                                          prevent_duplication=$6, keep_log=$7, max_attempts=$8,
+                                          backoff_base_seconds=$9, backoff_factor=$10, max_backoff_seconds=$11,
+                                          updated_at=STATEMENT_TIMESTAMP()""",
+                        r.queue_name, r.message_type, r.topic_name, r.description, r.run_as_subprocess,
+                        r.prevent_duplication, r.keep_log, r.max_attempts, r.backoff_base_seconds,
+                        r.backoff_factor, r.max_backoff_seconds)
+        self._bus.registration_map.clear()
+        self._logger.debug('Synchronised %d registrations', len(self.registry))
 
-    async def _remove_unregistered_queue(self, queue_list: list[str]):
+    async def _select_queues(self, queue_list: list[str]) -> list[str]:
+        """The queues of `queue_list` this host has handlers for; warns about the rest."""
         async with self._pool_connection() as conn:
-            await self._bus.build_registration_map(conn)
-
-        for queue_name in queue_list[:]:
-            found = False
-            for reg in self._bus.registration_map.values():
-                if reg.queue_name == queue_name:
-                    found = True
-                    break
-            if not found:
-                self._logger.warning(f'Queue {queue_name} has not been registered before!')
-                queue_list.remove(queue_name)
+            rows = await conn.fetch(
+                "SELECT queue_name, message_type FROM pgbus.registration WHERE queue_name = ANY($1::text[])",
+                queue_list)
+        selected = []
+        for queue_name in dict.fromkeys(queue_list):
+            if not self.registry.for_queue(queue_name):
+                self._logger.warning('This host has no handler for queue %s; it is not consumed', queue_name)
+                continue
+            unhandled = sorted(r['message_type'] for r in rows if r['queue_name'] == queue_name
+                               and self.registry.get(queue_name, r['message_type']) is None)
+            if unhandled:
+                self._logger.warning('Queue %s has registered message types without a handler in this host (%s); '
+                                     'such messages are dead-lettered when they arrive', queue_name,
+                                     ', '.join(unhandled))
+            selected.append(queue_name)
+        return selected
 
     def connect_func(self, queue_list: list[str]) -> pgbus_listener.ConnectFunc:
         # Postgres truncates application_name to 63 bytes.
@@ -350,14 +325,18 @@ class Host:
 
         return _connect
 
-    async def start(self, queue_list: list[str]):
-        """Process the given queues until stop() is called (or the task running start() is cancelled)."""
+    async def start(self, queue_list: list[str] | None = None):
+        """Process queues until stop() is called (or the task running start() is cancelled).
 
+        `queue_list` defaults to every queue in the registry. The routing metadata of every registered handler
+        is written to pgbus.registration first.
+        """
         if self._setting.timeout_in_minutes <= 0:
             raise ValueError('timeout_in_minutes should be at least one minute!')
 
-        # Eliminating queue name in the list that is not registered.
-        await self._remove_unregistered_queue(queue_list=queue_list)
+        self.registry.validate()
+        await self.sync_registrations()
+        queue_list = await self._select_queues(self.registry.queues() if queue_list is None else list(queue_list))
 
         if not queue_list:
             self._logger.warning('There was no registered queues in the provided list !')
@@ -533,7 +512,7 @@ class Host:
             try:
                 async with self._attempt_savepoint(conn):
                     await self._process_message_with_timeout(message.model_copy(deep=True), conn)
-            except (NoRetry, NotImplementedError):
+            except NoRetry:
                 await self._move_to_dead_letter(message, traceback.format_exc(), conn)
                 return
             except asyncio.CancelledError:

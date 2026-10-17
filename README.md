@@ -36,7 +36,7 @@ python -c "import importlib.resources as r; print(r.files('pgbus.schema') / 'set
 This creates the `pgbus` schema and tables (`registration`, `message`, `dead_letter`, `message_log`).
 
 ## Core concepts
-- **Registration**: Each queue/message_type pair is stored in `pgbus.registration` and points to a handler function path.
+- **Registration**: handlers are registered in code on the host (`host.register(...)` or `@registry.handler(...)`); `pgbus.registration` stores only the routing metadata (queue, message type, topic, flags, retry policy), which the host writes when it starts and producers validate against.
 - **Send**: Enqueue a command to a queue (`send`), optionally with priority and correlation key.
 - **Publish**: Fan-out to all queues registered to a topic (`publish`).
 - **Defer**: Schedule a message for later (`defer`); the host polls due messages.
@@ -45,7 +45,7 @@ This creates the `pgbus` schema and tables (`registration`, `message`, `dead_let
 ## Quick start
 
 ### 1) Create a handler
-Create an importable module with an async function that takes `context: HandlerContext` and `message: Message`. The annotations are required: `Host.register()` rejects handlers whose `context` and `message` parameters are not annotated with these types. See `examples/handlers.py` for more patterns.
+Create an async function that takes a `HandlerContext` and a `Message`. See `examples/handlers.py` for more patterns.
 
 ```python
 # my_handlers.py
@@ -58,36 +58,27 @@ async def print_handler(context: HandlerContext, message: Message) -> None:
 	logger.info("Got %s on %s", message.payload, message.queue_name)
 ```
 
-### 2) Register the queue
+### 2) Register the handler and run a host
 ```python
 import asyncio
-from pgbus import Bus, Host, Registration
+from pgbus import Bus, Host
+from my_handlers import print_handler
 
 POSTGRES_URL = "postgres://user:pass@host:5432/db"
 
 async def main():
-	bus = await Bus.from_connection_string(POSTGRES_URL)
-	host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
-
-	await host.register(Registration(
-		queue_name="demo_queue",
-		message_type="print",
-		topic_name=None,
-		handler_function="my_handlers.print_handler",
-		run_as_subprocess=False,
-		keep_log=True,
-	))
-
-	# Runs until SIGINT/SIGTERM (Ctrl+C on Windows), then stops gracefully.
-	await host.run_until_signal(["demo_queue"])
-	await bus.pool.close()
+	async with await Bus.from_connection_string(POSTGRES_URL) as bus:
+		host = Host(bus, POSTGRES_URL)
+		host.register("demo_queue", "print", print_handler, keep_log=True)
+		# Writes the registration, then runs until SIGINT/SIGTERM (Ctrl+C on Windows) and stops gracefully.
+		await host.run_until_signal()
 
 if __name__ == "__main__":
 	asyncio.run(main())
 ```
 
 Notes:
-- `connection_string_bypassed_pgbouncer` should point to a session-capable connection for LISTEN/NOTIFY.
+- The host's `dsn` must reach Postgres directly or through a session-mode pooler: LISTEN does not work through PgBouncer's transaction mode.
 - Concurrency per queue is controlled by `HostSettings.max_workers_per_queue` (default 1). The bus pool must be larger than the total number of workers; see [Pool sizing](#pool-sizing).
 
 ### 3) Produce messages
@@ -120,12 +111,12 @@ await bus.defer(msg, minutes_in_future=5)
 ```
 
 ## Handler options
-- `run_as_subprocess=True` runs the handler in a new Python process (`multiprocessing.Process`, spawned rather than forked on Windows and macOS) for isolation. The handler then gets no bus and no shared connection, so its work is not part of the dequeue transaction; on spawn platforms the host script's entry point must be guarded with `if __name__ == "__main__":`. Otherwise the handler runs in-process and can share the DB connection, and its transaction, via `context.shared_pg_connection`.
+- `run_as_subprocess=True` runs the handler in a new Python process (`multiprocessing.Process`, spawned rather than forked on Windows and macOS) for isolation. The handler then gets no bus and no shared connection, so its work is not part of the dequeue transaction; on spawn platforms the host script's entry point must be guarded with `if __name__ == "__main__":`. Otherwise the handler runs in-process and can share the DB connection, and its transaction, via `context.connection`.
 - `prevent_duplication=True` rejects enqueues with identical payload/queue/message_type already pending.
 - `keep_log=True` writes to `pgbus.message_log` after processing.
 
 ## Writing in-process handlers
-- Each attempt runs inside a savepoint of the worker's transaction. If the attempt raises (including a database error on `context.shared_pg_connection`), its writes are rolled back before the retry or the dead letter, so only the successful attempt's writes commit, together with the message log entry and the removal of the message. A handler that catches a database error and returns normally still counts as failed, because the transaction is left aborted.
+- Each attempt runs inside a savepoint of the worker's transaction. If the attempt raises (including a database error on `context.connection`), its writes are rolled back before the retry or the dead letter, so only the successful attempt's writes commit, together with the message log entry and the removal of the message. A handler that catches a database error and returns normally still counts as failed, because the transaction is left aborted.
 - Send follow-up messages with `context.send(...)`, `context.publish(...)` and `context.defer(...)`. They run on the shared connection, so the new messages commit atomically with the handler's message and the handler never needs a second pool connection. `context.bus` is still available; calling it without `conn=` takes another connection from the pool.
 - Do not `COMMIT` or `ROLLBACK` on the shared connection.
 - Raise `NoRetry` (from `pgbus`) to dead-letter a message without further attempts. This works for sub-process handlers too.

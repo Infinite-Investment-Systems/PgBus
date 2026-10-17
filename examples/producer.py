@@ -1,74 +1,23 @@
-import logging
+"""Send a few messages to the example queues: `python -m examples.producer` with POSTGRES_URL set.
+
+Start examples.consumer first: it writes the registrations the producer validates against.
+"""
 import asyncio
-import platform
+import logging
 import os
-from dotenv import load_dotenv
+
 from pgbus import Bus
-from pgbus import Host, HostSettings, Registration
-from pgbus import Message
 
 
-async def main():
-    load_dotenv()
-    logging.basicConfig(format='%(asctime)s - %(levelname)s - %(message)s', level=logging.DEBUG)
-    _logger = logging.getLogger('infinite')
-    # coloredlogs.install(level='DEBUG', logger=_logger)
-    conn_str = os.getenv('POSTGRES_URL')
-    pg_bus = await Bus.from_connection_string(conn_str)
-
-    bus_host = Host(
-        bus=pg_bus,
-        connection_string_bypassed_pgbouncer=conn_str,
-        logger=_logger)
-
-    await bus_host.register(Registration(
-        queue_name='test1',
-        message_type='print',
-        keep_log=True,
-        handler_function='examples.handlers.run',
-        run_as_subprocess=False))
-
-    await bus_host.register(Registration(
-        queue_name='test2',
-        message_type='print',
-        keep_log=True,
-        handler_function='examples.handlers.run',
-        run_as_subprocess=False))
-
-    # await bus_host.register(Registration(
-    #     queue_name='test',
-    #     message_type='raise',
-    #     keep_log=True,
-    #     handler_function='examples.handlers.run',
-    #     run_as_subprocess=False))
-
-    await bus_host.register(Registration(
-        queue_name='test',
-        message_type='sleep',
-        handler_function='examples.handlers.run',
-        keep_log=True,
-        run_as_subprocess=False))
-
-    await bus_host.register(Registration(
-        queue_name='test',
-        message_type='defer',
-        keep_log=True,
-        handler_function='examples.handlers.run', run_as_subprocess=False ) )
-
-
-    for i in range(30):
-        await pg_bus.send(queue_name=f'test{"1" if i%2==0 else "2"}', message_type='print', payload=f'message #{i} to be printed by test!')
-    #     await pg_bus.send(queue_name='test', message_type='print', payload=f'message #{i} to be printed by test2!')
-    #     await pg_bus.send(queue_name='test', message_type='sleep', payload=f'{i*1}')
-    #     # await pg_bus.send(queue_name='test2', message_type='asleep', payload=f'{i*2}')
-    #     # time.sleep(4)
-    # await pg_bus.send(queue_name='test', message_type='defer', payload='1')
-    # await pg_bus.send(queue_name='test', message_type='raise', payload='testing failure')
-    # # await pg_bus.send(queue_name='test', message_type='sleep', payload='40')
-    # await pg_bus.send(queue_name='test', message_type='print', payload='Another message to be printed!')
+async def main() -> None:
+    logging.basicConfig(format='%(asctime)s %(levelname)s %(name)s: %(message)s', level=logging.INFO)
+    async with await Bus.from_connection_string(os.environ['POSTGRES_URL']) as bus:
+        for i in range(10):
+            await bus.send("example", "print", payload=f"message #{i}")
+        await bus.send("example", "sleep", payload="2")
+        await bus.send("example", "forward", payload="hello")
+        await bus.send("example", "fail", payload="this one is dead-lettered after its retries")
 
 
 if __name__ == '__main__':
-    if platform.system() == 'Windows':
-        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
     asyncio.run(main())

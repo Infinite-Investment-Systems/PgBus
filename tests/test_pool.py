@@ -1,9 +1,9 @@
 """P0-10: context helpers on the shared connection, pool sizing check, acquire timeout."""
 import pytest
 
-from pgbus import Bus, Host, PoolAcquireTimeout
+from pgbus import Bus, PoolAcquireTimeout
 from tests import handlers
-from tests.conftest import POSTGRES_URL, count, register, registration, running_host, wait_until
+from tests.conftest import POSTGRES_URL, count, new_host, register, registration, running_host, wait_until
 
 
 async def test_context_send_needs_no_second_pool_connection(db, prefix, settings):
@@ -42,7 +42,7 @@ async def test_start_rejects_a_pool_that_cannot_cover_the_workers(db, prefix, se
     bus = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=2)
     try:
         await register(bus, registration(q1, "ok_handler"), registration(q2, "ok_handler"))
-        host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+        host = new_host(bus, settings)
         with pytest.raises(ValueError, match="pool max_size is 2"):
             await host.start([q1, q2])
     finally:
