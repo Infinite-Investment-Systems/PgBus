@@ -6,9 +6,9 @@ A process that runs a `Host` uses:
 
 - the `Bus` pool (`Bus.from_connection_string(..., max_pool_size=...)`). Every worker holds one pool connection for as long as it runs, so the pool needs more connections than `len(queues) * max_workers_per_queue`; `Host.start()` refuses to start otherwise. Add headroom for anything else that uses the same pool, such as sends outside handlers.
 - one LISTEN connection, outside the pool, opened from the host's `dsn`;
-- one more LISTEN connection, outside the pool, for the bus's registration watch (`Bus.from_connection_string(..., watch_registrations=True)`, the default), opened on the first registration lookup.
+- with `Bus.from_connection_string(..., watch_registrations=True)` (off by default), one more LISTEN connection, outside the pool, for the bus's registration watch, opened on the first registration lookup.
 
-A producer-only process uses its pool plus the registration watch connection.
+A producer-only process uses its pool, plus the registration watch connection when enabled.
 
 Workers are started on demand: one per wake-up, and a worker that finds a message starts a sibling while the queue's limit allows, so an idle queue holds no connection. Handlers should send through `context.send/publish/defer/schedule`, which use the worker's own connection: a handler that calls `bus.send` without `conn=` needs a second pool connection and can deadlock a fully used pool. Every acquire is bounded (`Bus(acquire_timeout=...)`, `HostSettings.pool_acquire_timeout_seconds`) and raises `PoolAcquireTimeout` instead of waiting forever.
 
@@ -22,7 +22,7 @@ Workers are started on demand: one per wake-up, and a worker that finds a messag
 
 - The bus pool disables asyncpg's prepared statement cache (`statement_cache_size=0`), so it works through PgBouncer in transaction mode. Every PgBus transaction is self-contained; `synchronous_commit` is only changed with `SET LOCAL` semantics.
 - `LISTEN` needs a session: point the host's `dsn` at Postgres directly (or at a session-mode pool).
-- For the registration watch, either use a direct connection string with `Bus.from_connection_string`, or pass `watch_registrations=False` (producers then see registration changes within `registration_ttl_seconds`), or build the bus as `Bus(pool, dsn=direct_dsn)`.
+- The registration watch is off by default (producers see registration changes within `registration_ttl_seconds`). If you turn it on, the connection string passed to `Bus.from_connection_string` must allow LISTEN; behind a transaction-mode pooler build the bus as `Bus(pool, dsn=direct_dsn)` instead.
 - A LISTEN connection must never sit idle in a transaction, or the server's notification queue cannot advance past it. PgBus's listener connections run no transactions. Watch `SELECT pg_notification_queue_usage();`: it should stay near 0.
 
 ## Notification modes

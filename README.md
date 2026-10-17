@@ -151,7 +151,9 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 | `subprocess_start_method` | `"spawn"` | `multiprocessing` start method of the workers. |
 | `pool_acquire_timeout_seconds` | 30 | Wait for a pool connection before raising `PoolAcquireTimeout`. |
 
-`Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"debounced"`, `"off"`), `notify_debounce_ms`, `registration_ttl_seconds` and `watch_registrations`.
+`Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"debounced"`, `"off"`), `notify_debounce_ms`, `registration_ttl_seconds` and (`from_connection_string` only) `watch_registrations`.
+
+Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60), so a registration change reaches them within that time. `watch_registrations=True` makes the bus also `LISTEN` on `pgbus_registration_changed`, on one more connection, and drop its cache as soon as a change is announced. Turn it on when a producer must stop sending to an unregistered type, or honour a changed `prevent_duplication`, at once rather than within the TTL; leave it off for short-lived producers, behind PgBouncer's transaction mode, or when a lower TTL is good enough. Hosts always listen for registration changes on their own LISTEN connection.
 
 ## Running and stopping
 - `await host.start(queue_list=None)` consumes the given queues (default: every queue in the registry) until `await host.stop()`; `run_until_signal()` adds SIGINT/SIGTERM handling.
@@ -160,7 +162,7 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 
 ## Administration
 - Dead letters keep the message key. `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, `message_type=`, `limit=`, `all=True`) moves them back.
-- `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts and producers hear about changes at once through `pgbus_registration_changed`.
+- `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts hear about changes at once through `pgbus_registration_changed`; producers within `registration_ttl_seconds`, or at once with `watch_registrations=True`.
 - Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring queries): [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 ## Errors

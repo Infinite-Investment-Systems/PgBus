@@ -29,7 +29,8 @@ async def test_cache_is_reloaded_after_its_ttl(bus, db, prefix):
 async def test_producer_drops_its_cache_when_a_registration_changes(bus, db, prefix):
     queue = prefix + "watch"
     await register(bus, registration(queue, "ok_handler"))
-    producer = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=2, registration_ttl_seconds=3600)
+    producer = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=2, registration_ttl_seconds=3600,
+                                                watch_registrations=True)
     try:
         assert await producer.send(queue, "msg", payload="a")  # loads the cache and starts watching
         assert await wait_until(lambda: _watching(db), timeout=5)
@@ -109,3 +110,10 @@ async def test_sync_keeps_a_paused_registration_paused(bus, db, prefix):
 def test_negative_ttl_is_rejected():
     with pytest.raises(ValueError):
         Bus(None, registration_ttl_seconds=-1)
+
+
+async def test_from_connection_string_does_not_watch_by_default(bus, db, prefix):
+    queue = prefix + "nowatch"
+    await register(bus, registration(queue, "ok_handler"))
+    assert await bus.send(queue, "msg", payload="a")  # loads the cache
+    assert bus._watch_task is None

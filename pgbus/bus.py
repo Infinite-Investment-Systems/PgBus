@@ -113,7 +113,7 @@ class Bus:
                                      notify_mode: NotifyMode = "after_commit",
                                      notify_debounce_ms: float = 50,
                                      registration_ttl_seconds: float = 60,
-                                     watch_registrations: bool = True,
+                                     watch_registrations: bool = False,
                                      metrics: Metrics | None = None) -> Bus:
         """Create a Bus with its own pool.
 
@@ -126,8 +126,11 @@ class Bus:
             check_schema: Raise SchemaVersionMismatch right away when the database schema is not the version
                           this release needs (otherwise the first registration lookup checks it).
             notify_mode, notify_debounce_ms, registration_ttl_seconds, metrics: See Bus().
-            watch_registrations: LISTEN for registration changes on a dedicated connection to the same
-                                 database (it must not go through PgBouncer's transaction mode).
+            watch_registrations: Also LISTEN for registration changes, on one more dedicated connection to the
+                                 same database (it must not go through PgBouncer's transaction mode), and drop
+                                 the cache as soon as one is announced. Off by default: the cache then follows
+                                 changes within registration_ttl_seconds. Turn it on when a producer must see
+                                 an unregister or a duplicate-prevention change at once.
         """
         pool = await asyncpg.create_pool(connection_string,
                                          statement_cache_size=0,
