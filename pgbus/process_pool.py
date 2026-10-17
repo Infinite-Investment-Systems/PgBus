@@ -1,153 +1,258 @@
+"""Sub-process handler execution: a persistent, recycled pool of worker processes.
+
+Sub-process handlers exist for handlers whose memory the host must get back: CPython seldom returns freed
+arena memory (large numpy or pandas allocations, a fragmented heap) to the operating system, so only the end
+of a process reliably reclaims it. Workers are therefore recycled after max_tasks_per_child messages, or
+sooner when their resident memory passes max_rss_mb, and "fresh" isolation runs a message in a process of its
+own. A worker that exceeds its time limit, or whose handler crashes it, is killed and replaced.
+
+Workers are started with the "spawn" method by default (the only one on Windows, the default on macOS): the
+child imports the handler's module, and the application's main module must be import-safe, with its entry
+point guarded by `if __name__ == "__main__":`.
+"""
+from __future__ import annotations
+
+import asyncio
+import concurrent.futures
 import dataclasses
-import multiprocessing
+import logging
 import logging.handlers
+import multiprocessing
+import multiprocessing.connection
+import os
 import platform
 import traceback
-import asyncio
-from pgbus.context import HandlerContext
+from typing import Any, Callable
+
 from pgbus.exceptions import NoRetry, SubProcessHandlerError
-from pgbus.models import Message
 
 logger = logging.getLogger(__name__)
+
+_JOIN_SECONDS = 5
 
 
 @dataclasses.dataclass(frozen=True)
 class SubProcessResult:
-    """What the child reports back to the parent. Plain data, so it pickles whatever the handler raised."""
+    """What a worker reports back for one task. Plain data, so it pickles whatever the handler raised."""
     success: bool
     no_retry: bool = False
     exception_type: str | None = None
     message: str | None = None
     traceback: str | None = None
+    pid: int = 0
+    recycle: bool = False  # the worker exits after this task
 
 
-class SubProcessRunner:
-    """
-    A utility class to help with forking a new process and running the processing functions as a separate
-    python process. This is only used for queues that are registered with run_as_subprocess as True.
-    The parent process will call the child process asynchronously as a coroutine.
-    Log entries emitted by the child process are exchanged back to the parent process to log.
-    Exceptions thrown by the child process are also exchanged back to the parent process to catch and handle.
-    """
-    async def run(self,
-                  context: HandlerContext,
-                  message: Message,
-                  handler):
-        with multiprocessing.Manager() as mp_manager:
-            logger_queue = mp_manager.Queue()
-            result_queue = mp_manager.Queue()
+class _Worker:
+    def __init__(self, process: multiprocessing.process.BaseProcess, conn: multiprocessing.connection.Connection):
+        self.process = process
+        self.conn = conn
 
-            handlers = self._get_all_configured_handlers()
-            listener = logging.handlers.QueueListener(
-                logger_queue,
-                *handlers,
-                respect_handler_level=True)
-            listener.start()
+    @property
+    def name(self) -> str:
+        return f'{self.process.name} (pid {self.process.pid})'
 
-            process = multiprocessing.Process(target=self._process_message,
-                                              args=(context,
-                                                    message,
-                                                    handler,
-                                                    logger_queue,
-                                                    result_queue,
-                                                    logging.getLogger().getEffectiveLevel()))
-            process.name = f'{message.queue_name}-{message.message_type}-{message.key}'
-            process.start()
 
-            # Wait for the process to complete using an executor to avoid blocking the asyncio event loop
+class ProcessPool:
+    """Runs handlers in worker processes, at most `size` at a time (plus "fresh" ones, which have their own)."""
+
+    def __init__(self, size: int, *, max_tasks_per_child: int = 100, max_rss_mb: float | None = None,
+                 start_method: str | None = "spawn"):
+        if size < 1:
+            raise ValueError('size must be at least 1')
+        if max_tasks_per_child < 1:
+            raise ValueError('max_tasks_per_child must be at least 1')
+        self.size = size
+        self.max_tasks_per_child = max_tasks_per_child
+        self.max_rss_mb = max_rss_mb
+        self._mp = multiprocessing.get_context(start_method)
+        self._slots = asyncio.Semaphore(size)
+        self._idle: list[_Worker] = []
+        self._busy: set[_Worker] = set()
+        # Blocking pipe reads and process starts and joins run here, never on the event loop.
+        self._threads = concurrent.futures.ThreadPoolExecutor(max_workers=2 * size + 4,
+                                                              thread_name_prefix='pgbus-process-pool')
+        # Child log records come back through this queue and are handled by the parent's loggers.
+        self._log_queue = self._mp.Queue()
+        self._log_listener = logging.handlers.QueueListener(self._log_queue, _ToParentLoggers())
+        self._log_listener.start()
+        self._closed = False
+        self._spawned = 0
+
+    async def run(self, handler: Callable, context: Any, message: Any, *, fresh: bool = False) -> None:
+        """Run `handler(context, message)` in a worker; raise NoRetry or SubProcessHandlerError on failure.
+
+        Cancelling the call (handler timeout, host stop) kills the worker.
+        """
+        if self._closed:
+            raise RuntimeError('The process pool is closed')
+        if fresh:
+            worker = await self._spawn(max_tasks=1)
             try:
-                await asyncio.get_running_loop().run_in_executor(None, process.join)
-            except BaseException:
-                # Cancelled (host stop or handler timeout): the child must not outlive the attempt.
-                logger.warning('Killing sub-process %s', process.name)
-                process.kill()
-                process.join(5)
-                raise
+                result = await self._exchange(worker, handler, context, message)
             finally:
-                listener.stop()
+                await self._retire(worker)
+            _raise_for(result)
+            return
 
-            exit_code = process.exitcode
-            result: SubProcessResult | None = None
+        async with self._slots:
+            worker = self._idle.pop() if self._idle else await self._spawn(self.max_tasks_per_child)
+            self._busy.add(worker)
+            keep = False
             try:
-                result = result_queue.get(timeout=1)
-            except (Exception,):
-                pass
+                result = await self._exchange(worker, handler, context, message)
+                keep = not result.recycle and not self._closed
             finally:
-                self._deplete_queue(result_queue)
-                self._deplete_queue(logger_queue)
-                try:
-                    process.terminate()
-                    if process.is_alive():
-                        process.kill()
-                except Exception:
-                    logger.debug('Failed to terminate sub-process %s', process.name, exc_info=True)
+                self._busy.discard(worker)
+                if keep:
+                    self._idle.append(worker)
+                else:
+                    await self._retire(worker)
+        _raise_for(result)
 
-            # A handler that raised reports it on the queue (and the child then exits non-zero);
-            # surface the child's own exception rather than the exit code.
-            if result is not None and not result.success:
-                if result.no_retry:
-                    raise NoRetry(result.traceback)
-                raise SubProcessHandlerError(result.traceback or f'{result.exception_type}: {result.message}',
-                                             exception_type=result.exception_type,
-                                             child_message=result.message,
-                                             child_traceback=result.traceback)
-
-            # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
-            # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
-            if exit_code != 0:
-                raise SubProcessHandlerError(f'Sub-process {process.name} exited with code {exit_code}',
-                                             exit_code=exit_code)
-
-    @staticmethod
-    def _deplete_queue(queue: multiprocessing.Queue):
-        while True:
-            try:
-                queue.get(True, 0.1)
-            except Exception:
-                return
-
-    @staticmethod
-    def _process_message(context: HandlerContext,
-                         message: Message,
-                         handler,
-                         logger_queue: multiprocessing.Queue,
-                         result_queue: multiprocessing.Queue,
-                         log_level: int = logging.WARNING):
+    async def _exchange(self, worker: _Worker, handler: Callable, context: Any, message: Any) -> SubProcessResult:
+        loop = asyncio.get_running_loop()
         try:
-            # Forward the child's records to the parent's handlers, at the parent's level.
-            h = logging.handlers.QueueHandler(logger_queue)
-            root = logging.getLogger()
-            root.addHandler(h)
-            root.setLevel(log_level)
-            logger.debug('Running %s in a sub-process', handler.__qualname__)
-            # noinspection PyCallingNonCallable
-            if platform.system() == 'Windows':
-                asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
-            # noinspection PyCallingNonCallable
-            asyncio.run(handler(context, message))
-            logger.debug('%s finished successfully', handler.__qualname__)
-            result_queue.put(SubProcessResult(success=True))
-
-        except Exception as ex:
-            result_queue.put(SubProcessResult(success=False,
-                                              no_retry=isinstance(ex, NoRetry),
-                                              exception_type=type(ex).__qualname__,
-                                              message=str(ex),
-                                              traceback=traceback.format_exc()))
+            await loop.run_in_executor(self._threads, worker.conn.send, (handler, context, message))
+            result = await loop.run_in_executor(self._threads, _receive, worker.conn)
+        except BaseException:
+            # Cancelled (timeout, stop) or the pipe broke: the worker must not outlive the attempt.
+            logger.warning('Killing worker %s', worker.name)
+            worker.process.kill()
             raise
+        if result is None:
+            # The worker died without reporting (killed, crashed in C code, os._exit()): only the exit code tells.
+            await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
+            exit_code = worker.process.exitcode
+            raise SubProcessHandlerError(f'Sub-process {worker.name} exited with code {exit_code} '
+                                         f'without reporting a result', exit_code=exit_code)
+        return result
 
-    @staticmethod
-    def _get_all_configured_handlers():
-        """Retrieve all handlers from the configured loggers, including the root logger."""
-        all_handlers = []
-        # Retrieve handlers from the root logger
-        for handler in logging.getLogger().handlers:
-            all_handlers.append(handler)
+    async def _spawn(self, max_tasks: int) -> _Worker:
+        parent_end, child_end = self._mp.Pipe()
+        self._spawned += 1
+        process = self._mp.Process(
+            target=_worker_main,
+            args=(child_end, self._log_queue, logging.getLogger().getEffectiveLevel(), max_tasks, self.max_rss_mb),
+            name=f'pgbus-worker-{self._spawned}', daemon=True)
+        await asyncio.get_running_loop().run_in_executor(self._threads, process.start)
+        child_end.close()
+        logger.debug('Started worker process %s', process.pid)
+        return _Worker(process, parent_end)
 
-        # TODO: needs a bit more investigation
-        # Retrieve handlers from all other configured loggers
-        # for logger_name in logging.Logger.manager.loggerDict:
-        #     logger = logging.getLogger(logger_name)
-        #     if hasattr(logger, 'handlers'):
-        #         all_handlers.extend(logger.handlers)
-        return all_handlers
+    async def _retire(self, worker: _Worker) -> None:
+        """Let a worker exit (it does by itself after its last task), killing it if it does not."""
+        loop = asyncio.get_running_loop()
+        if worker.process.is_alive():
+            try:
+                worker.conn.send(None)
+            except (OSError, ValueError):
+                pass
+            await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
+            if worker.process.is_alive():
+                worker.process.kill()
+                await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
+        else:
+            await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
+        worker.conn.close()
+        logger.debug('Worker %s exited with code %s', worker.name, worker.process.exitcode)
+
+    async def close(self) -> None:
+        """Stop the idle workers; busy ones are killed. The pool cannot be used afterwards."""
+        if self._closed:
+            return
+        self._closed = True
+        workers, self._idle = self._idle, []
+        for worker in list(self._busy):
+            worker.process.kill()
+        await asyncio.gather(*(self._retire(w) for w in workers), return_exceptions=True)
+        self._log_listener.stop()
+        self._log_queue.close()
+        self._threads.shutdown(wait=False)
+
+
+def _raise_for(result: SubProcessResult) -> None:
+    if result.success:
+        return
+    if result.no_retry:
+        raise NoRetry(result.traceback or result.message)
+    raise SubProcessHandlerError(result.traceback or f'{result.exception_type}: {result.message}',
+                                 exception_type=result.exception_type, child_message=result.message,
+                                 child_traceback=result.traceback)
+
+
+def _receive(conn: multiprocessing.connection.Connection) -> SubProcessResult | None:
+    try:
+        return conn.recv()
+    except (EOFError, OSError):
+        return None
+
+
+class _ToParentLoggers(logging.Handler):
+    """Hands a record from a child to the parent's logger of the same name."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        logging.getLogger(record.name).handle(record)
+
+
+# --------------------------------------------------------------------------------------------------------------
+# The worker process
+
+
+def _worker_main(conn: multiprocessing.connection.Connection, log_queue, log_level: int, max_tasks: int,
+                 max_rss_mb: float | None) -> None:
+    root = logging.getLogger()
+    root.handlers[:] = [logging.handlers.QueueHandler(log_queue)]
+    root.setLevel(log_level)
+    if platform.system() == 'Windows':
+        asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    tasks = 0
+    while True:
+        try:
+            task = conn.recv()
+        except (EOFError, OSError):
+            return  # the parent went away
+        except Exception as ex:
+            # The task did not unpickle, e.g. the handler's module cannot be imported here.
+            conn.send(_failure(ex))
+            continue
+        if task is None:
+            return
+        handler, context, message = task
+        try:
+            asyncio.run(handler(context, message))
+            result = SubProcessResult(success=True)
+        except Exception as ex:
+            result = _failure(ex)
+        tasks += 1
+        recycle = tasks >= max_tasks or _rss_exceeded(max_rss_mb)
+        conn.send(dataclasses.replace(result, pid=os.getpid(), recycle=recycle))
+        if recycle:
+            return
+
+
+def _failure(ex: Exception) -> SubProcessResult:
+    return SubProcessResult(success=False, no_retry=isinstance(ex, NoRetry), exception_type=type(ex).__qualname__,
+                            message=str(ex), traceback=traceback.format_exc(), pid=os.getpid())
+
+
+def _rss_exceeded(max_rss_mb: float | None) -> bool:
+    """Whether this process's resident memory is above the limit; False when it cannot be measured."""
+    if not max_rss_mb:
+        return False
+    try:
+        import psutil
+        rss = psutil.Process().memory_info().rss
+    except ImportError:
+        try:
+            import resource
+        except ImportError:
+            return False  # neither psutil nor resource (Windows without psutil): not measured
+        # Peak, not current, resident size: kilobytes on Linux, bytes on macOS.
+        peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        rss = peak if platform.system() == 'Darwin' else peak * 1024
+    if rss > max_rss_mb * 1024 * 1024:
+        logging.getLogger(__name__).info('Worker %s uses %.0f MB, above %s MB; recycling it',
+                                         os.getpid(), rss / 1024 / 1024, max_rss_mb)
+        return True
+    return False

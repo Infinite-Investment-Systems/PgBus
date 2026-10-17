@@ -77,6 +77,14 @@ class HostSettings(BaseSettings):
     # How the host announces messages that handlers send in their transaction (context.send/publish/defer):
     # "after_commit", "debounced" or "off", as Bus(notify_mode=...). None uses the bus's mode.
     notify_mode: Literal["after_commit", "debounced", "off"] | None = None
+    # Sub-process handlers (isolation "pool") run in a persistent pool of worker processes: subprocess_pool_size
+    # workers (default: one per consumed queue), each replaced after max_tasks_per_child messages, or after a
+    # message that left its resident memory above subprocess_max_rss_mb (measured in the worker with psutil, or
+    # resource where available; not measured otherwise). Workers are started with subprocess_start_method.
+    subprocess_pool_size: int | None = Field(default=None, ge=1)
+    max_tasks_per_child: int = Field(default=100, ge=1)
+    subprocess_max_rss_mb: float | None = Field(default=None, gt=0)
+    subprocess_start_method: Literal["spawn", "forkserver", "fork"] = "spawn"
     # How long the host trusts its copy of its registrations' flags (is_active, keep_log, retry policy) when no
     # pgbus_registration_changed notification arrives.
     registration_ttl_seconds: float = Field(default=60, ge=0)

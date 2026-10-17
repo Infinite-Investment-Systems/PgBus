@@ -16,7 +16,7 @@ from pgbus.bus import REGISTRATION_CHANNEL, Bus
 from pgbus.context import HandlerContext
 from pgbus.exceptions import HandlerTimeout, NoRetry
 from pgbus.models import HostSettings, Message, Registration
-from pgbus.process_pool import SubProcessRunner
+from pgbus.process_pool import ProcessPool
 from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
 
 if sys.version_info < (3, 11, 0):
@@ -92,6 +92,7 @@ class Host:
         self._flags: dict[tuple[str, str], Registration] = {}
         self._flags_loaded_at: float | None = None
         self._queues: list[str] = []
+        self._process_pool: ProcessPool | None = None  # started on the first sub-process message
         self._listener_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
@@ -146,6 +147,7 @@ class Host:
                 for t in pending:
                     t.cancel()
                 await asyncio.wait(pending)
+        await self._close_process_pool()
         self._stopped.set()
 
     async def aclose(self) -> None:
@@ -324,6 +326,7 @@ class Host:
             else:
                 # start() failed or was cancelled: do not leave workers running behind the caller's back.
                 await self._cancel_workers()
+                await self._close_process_pool()
 
     def _check_pool_size(self, queue_count: int, workers_per_queue: int) -> None:
         total_workers = queue_count * workers_per_queue
@@ -335,6 +338,20 @@ class Host:
                 f'it runs, so the pool needs more connections than workers (max_size of at least '
                 f'{total_workers + 1}, more if the same pool also serves sends outside handlers). '
                 f'Enlarge the pool or lower max_workers_per_queue.')
+
+    def _pool(self) -> ProcessPool:
+        if self._process_pool is None:
+            s = self._setting
+            self._process_pool = ProcessPool(s.subprocess_pool_size or max(1, len(self._queues)),
+                                             max_tasks_per_child=s.max_tasks_per_child,
+                                             max_rss_mb=s.subprocess_max_rss_mb,
+                                             start_method=s.subprocess_start_method)
+        return self._process_pool
+
+    async def _close_process_pool(self) -> None:
+        pool, self._process_pool = self._process_pool, None
+        if pool is not None:
+            await pool.close()
 
     async def _cancel_polling(self) -> None:
         tasks = [t for t in self._poll_tasks if not t.done()]
@@ -704,8 +721,9 @@ class Host:
         self._logger.debug('Handling message %s (%s@%s, attempt %d)',
                            message.key, message.message_type, message.queue_name, message.attempts)
         if entry.run_as_subprocess:
-            await SubProcessRunner().run(context=HandlerContext(settings=self._setting), message=message,
-                                         handler=entry.handler)
+            # A sub-process gets the settings only; see HandlerContext.__getstate__.
+            await self._pool().run(entry.handler, HandlerContext(settings=self._setting), message,
+                                   fresh=entry.isolation == 'fresh')
         else:
             await entry.handler(context, message)
 

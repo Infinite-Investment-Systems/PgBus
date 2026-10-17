@@ -138,3 +138,8 @@ async def leased_sleep_handler(context: HandlerContext, message: Message) -> Non
 
 
 CONNECTIONS: "collections.defaultdict[str, list]" = collections.defaultdict(list)
+
+
+async def sub_pid_handler(context: HandlerContext, message: Message) -> None:
+    """Appends the worker's process id to the file named by the payload."""
+    _touch(message.payload, str(os.getpid()))
