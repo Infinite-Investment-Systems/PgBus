@@ -1,32 +1,38 @@
-from typing import Any
-from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage
-from infsystems.pgbus.BaseBus import BasePgBus
+"""The context object every handler receives."""
+from __future__ import annotations
+
+from typing import TYPE_CHECKING, Any
+
 import asyncpg
 
-class PgBusHandlerContext:
-    """
-    An instance of this class will be created and sent to messaging processing functions, so that they can
-    access the same pg connection and same bus instance, in case of in-proc handlers.
-    for processing functions that needs to be run in a new process (run_as_subprocess), since we can't
-    serialize those objects, new instances will be created. In this case, you can't rely on transaction consistency.
+from pgbus.models import HostSettings, Message
+
+if TYPE_CHECKING:
+    from pgbus.bus import Bus
+
+
+class HandlerContext:
+    """What a handler gets besides its message.
+
+    In-process handlers get the host's bus and the worker's connection (`shared_pg_connection`), whose
+    transaction also dequeues the message. Sub-process handlers get neither (they cannot be pickled), so their
+    work is not part of that transaction.
     """
 
     def __init__(self,
-                 bus: BasePgBus|None = None,
-                 setting: PgBusHostSettings|None = None,
-                 shared_pg_connection: asyncpg.connection.Connection|None = None,
-                 context_object_in_proc: Any|None = None,
-                 container: Any|None = None):
-        self.bus: BasePgBus|None = bus
-        self.setting: PgBusHostSettings|None = setting
+                 bus: Bus | None = None,
+                 setting: HostSettings | None = None,
+                 shared_pg_connection: asyncpg.connection.Connection | None = None,
+                 context_object_in_proc: Any | None = None):
+        self.bus: Bus | None = bus
+        self.setting: HostSettings | None = setting
         self.shared_pg_connection = shared_pg_connection
         self.context_object_in_proc = context_object_in_proc
-        self.container: Any|None = container
 
-    def _require_bus(self) -> BasePgBus:
+    def _require_bus(self) -> Bus:
         if self.bus is None:
             raise RuntimeError('This context has no bus (sub-process handlers get none); '
-                               'create a PgBus inside the handler instead.')
+                               'create a Bus inside the handler instead.')
         return self.bus
 
     async def send(self, queue_name: str, message_type: str, payload: str, priority: int = 0,
@@ -49,7 +55,7 @@ class PgBusHandlerContext:
                                           correlation_key=correlation_key,
                                           conn=conn or self.shared_pg_connection)
 
-    async def defer(self, message: PgBusMessage, minutes_in_future: int,
+    async def defer(self, message: Message, minutes_in_future: int,
                     conn: asyncpg.connection.Connection | None = None) -> bool:
         """bus.defer() on the shared connection unless `conn` is given."""
         return await self._require_bus().defer(message=message, minutes_in_future=minutes_in_future,

@@ -5,9 +5,10 @@ import platform
 import traceback
 # noinspection PyProtectedMember
 from pydoc import locate
-from infsystems.pgbus.PgBusHandlerContext import *
 import asyncio
-from infsystems.pgbus.bus_model import NoRetryException, PgBusMessage
+from pgbus.context import HandlerContext
+from pgbus.exceptions import NoRetry, SubProcessHandlerError
+from pgbus.models import Message
 
 logger = logging.getLogger(__name__)
 
@@ -22,16 +23,7 @@ class SubProcessResult:
     traceback: str | None = None
 
 
-class SubProcessHandlerError(Exception):
-    """A sub-process handler raised; carries the child's exception type and formatted traceback."""
-    def __init__(self, result: SubProcessResult):
-        self.exception_type = result.exception_type
-        self.child_message = result.message
-        self.child_traceback = result.traceback
-        super().__init__(result.traceback or f'{result.exception_type}: {result.message}')
-
-
-class PgBusSubProcessFork:
+class SubProcessRunner:
     """
     A utility class to help with forking a new process and running the processing functions as a separate
     python process. This is only used for queues that are registered with run_as_subprocess as True.
@@ -40,8 +32,8 @@ class PgBusSubProcessFork:
     Exceptions thrown by the child process are also exchanged back to the parent process to catch and handle.
     """
     async def run(self,
-                  context: PgBusHandlerContext,
-                  message: PgBusMessage,
+                  context: HandlerContext,
+                  message: Message,
                   handler_function: str
                   ):
         with multiprocessing.Manager() as mp_manager:
@@ -97,13 +89,17 @@ class PgBusSubProcessFork:
             # surface the child's own exception rather than the exit code.
             if result is not None and not result.success:
                 if result.no_retry:
-                    raise NoRetryException(result.traceback)
-                raise SubProcessHandlerError(result)
+                    raise NoRetry(result.traceback)
+                raise SubProcessHandlerError(result.traceback or f'{result.exception_type}: {result.message}',
+                                             exception_type=result.exception_type,
+                                             child_message=result.message,
+                                             child_traceback=result.traceback)
 
             # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
             # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
             if exit_code != 0:
-                raise RuntimeError(f'Sub-process {process.name} exited with code {exit_code}')
+                raise SubProcessHandlerError(f'Sub-process {process.name} exited with code {exit_code}',
+                                             exit_code=exit_code)
 
     @staticmethod
     def _deplete_queue(queue: multiprocessing.Queue):
@@ -114,8 +110,8 @@ class PgBusSubProcessFork:
                 return
 
     @staticmethod
-    def _process_message(context: PgBusHandlerContext,
-                         message: PgBusMessage,
+    def _process_message(context: HandlerContext,
+                         message: Message,
                          handler_function: str,
                          logger_queue: multiprocessing.Queue,
                          result_queue: multiprocessing.Queue,
@@ -138,7 +134,7 @@ class PgBusSubProcessFork:
 
         except Exception as ex:
             result_queue.put(SubProcessResult(success=False,
-                                              no_retry=isinstance(ex, NoRetryException),
+                                              no_retry=isinstance(ex, NoRetry),
                                               exception_type=type(ex).__qualname__,
                                               message=str(ex),
                                               traceback=traceback.format_exc()))

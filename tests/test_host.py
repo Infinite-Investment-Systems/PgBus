@@ -1,9 +1,9 @@
-"""Consumer side: PgBusHost processing, retries, dead-lettering, subprocess handlers, stop, reconnect."""
+"""Consumer side: Host processing, retries, dead-lettering, subprocess handlers, stop, reconnect."""
 import asyncio
 import contextlib
 import logging
 
-from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage
+from pgbus import HostSettings, Message
 from tests import handlers
 from tests.conftest import count, listener_pid, register, registration, running_host, wait_until
 
@@ -68,7 +68,7 @@ async def test_deferred_message_is_not_processed_early(bus, db, prefix, settings
     await register(bus, registration(queue, "ok_handler"))
 
     async with running_host(bus, db, [queue], settings):
-        await bus.defer(PgBusMessage(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=1)
+        await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=1)
         await bus.send(queue, "msg", payload="now")
         assert await wait_until(lambda: count(db, "message_log", queue))
         await asyncio.sleep(2)
@@ -121,7 +121,7 @@ async def test_subprocess_that_exits_without_raising_is_not_a_success(bus, db, p
 
 
 async def test_subprocess_no_retry_exception_is_not_retried(bus, db, prefix, settings, tmp_path):
-    """P0-2: NoRetryException raised in a sub-process reaches the parent as the same class."""
+    """P0-2: NoRetry raised in a sub-process reaches the parent as the same class."""
     queue = prefix + "subnoretry"
     marker = tmp_path / "calls.txt"
     await register(bus, registration(queue, "sub_no_retry_handler", run_as_subprocess=True))
@@ -132,7 +132,7 @@ async def test_subprocess_no_retry_exception_is_not_retried(bus, db, prefix, set
 
     assert lines(marker) == ["no-retry"]
     error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
-    assert "NoRetryException" in error and "do not retry this one" in error
+    assert "NoRetry" in error and "do not retry this one" in error
 
 
 async def test_db_error_in_handler_ends_in_dead_letter(bus, db, prefix, settings):
@@ -199,7 +199,7 @@ async def test_worker_failure_is_logged_with_the_queue_name(bus, db, prefix, set
     """P0-11: an exception escaping the worker loop is logged by the done-callback."""
     queue = prefix + "workerfail"
     await register(bus, registration(queue, "ok_handler"))
-    caplog.set_level(logging.ERROR, logger="infsystems.pgbus.PgBusHost")
+    caplog.set_level(logging.ERROR, logger="pgbus.host")
 
     async with running_host(bus, db, [queue], settings) as host:
         async def broken_pull(*args, **kwargs):
@@ -253,7 +253,7 @@ async def test_message_sent_while_worker_sees_empty_queue_is_not_lost(bus, db, p
     queue = prefix + "wakeup"
     await register(bus, registration(queue, "ok_handler"))
     # A poll timeout far beyond the test's patience, so only the wake-up path can deliver the second message.
-    slow_poll = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+    slow_poll = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
 
     async with running_host(bus, db, [queue], slow_poll) as host:
         original_pull = host._pull_and_lock
@@ -284,7 +284,7 @@ async def test_workers_grow_with_the_backlog_up_to_the_limit(bus, db, prefix):
     await register(bus, registration(queue, "concurrency_handler"))
     for _ in range(6):
         await bus.send(queue, "msg", payload="1")
-    three_workers = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=1,
+    three_workers = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=1,
                                       max_workers_per_queue=3)
 
     async with running_host(bus, db, [queue], three_workers) as host:
@@ -306,7 +306,7 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
     """P1-2: a NOTIFY arriving after the worker's final wake check, while it still holds its permit, is not lost."""
     queue = prefix + "lateexit"
     await register(bus, registration(queue, "ok_handler"))
-    slow_poll = PgBusHostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+    slow_poll = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
     original_connection = bus.connection
     raced = False
 

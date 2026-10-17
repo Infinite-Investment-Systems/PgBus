@@ -2,17 +2,17 @@ import logging
 import asyncio
 import os
 from dotenv import load_dotenv
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
-from infsystems.pgbus.bus_model import *
+from pgbus import Bus
+from pgbus import HandlerContext
+from pgbus import Message
 
 
-async def run(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+async def run(context: HandlerContext, message: Message) -> None:
     load_dotenv()
 
     _logger = logging.getLogger('infinite')
     if not context.bus:
-        context.bus = await PgBus.from_connection_string(os.getenv('POSTGRES_URL'))
+        context.bus = await Bus.from_connection_string(os.getenv('POSTGRES_URL'))
 
     if message.message_type == 'sleep':
         _logger.info('Running sleep function.')

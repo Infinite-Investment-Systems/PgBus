@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgbus"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Lightweight PostgreSQL LISTEN/NOTIFY based message bus"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,7 +12,7 @@ license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Infinite Investment Systems" }]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -42,12 +42,15 @@ dev = [
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
 
+[tool.setuptools.dynamic]
+version = { attr = "pgbus.__version__" }
+
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["infsystems", "infsystems.*"]
+include = ["pgbus", "pgbus.*"]
 
 [tool.setuptools.package-data]
-"infsystems.pgbus" = ["database/*.sql"]
+"pgbus.schema" = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

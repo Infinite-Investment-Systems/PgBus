@@ -201,8 +201,6 @@ class NotificationListener:
                 failed_connect_attempts = 1
                 try:
 
-                    await connection.execute(f"SET application_name TO 'PgBusHost-{'-'.join(queue_per_channel.keys())}'")
-
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)
                         await connection.add_listener(channel, push)

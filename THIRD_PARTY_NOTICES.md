@@ -5,7 +5,7 @@ PgBus includes code derived from the following third-party software.
 ## asyncpg-listen
 
 - Source: https://github.com/anna-money/asyncpg-listen
-- Used in: `infsystems/pgbus/pgbus_listener.py` (modified)
+- Used in: `pgbus/listener.py` (modified)
 - License: MIT
 
 ```

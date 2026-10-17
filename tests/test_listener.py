@@ -1,7 +1,7 @@
 """NotificationListener details that need no running host."""
 import asyncio
 
-from infsystems.pgbus.pgbus_listener import NotificationListener
+from pgbus.listener import NotificationListener
 
 
 async def test_push_collapses_pending_notifications_per_channel():

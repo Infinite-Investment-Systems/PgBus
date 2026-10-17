@@ -1,8 +1,7 @@
 """Producer side: send, publish, defer, duplicate prevention, pool usage."""
 import datetime
 
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.bus_model import PgBusMessage
+from pgbus import Bus, Message
 from tests.conftest import POSTGRES_URL, register, registration
 
 
@@ -35,7 +34,7 @@ async def test_defer_schedules_in_the_future(bus, db, prefix):
     queue = prefix + "defer"
     await register(bus, registration(queue, "ok_handler"))
 
-    assert await bus.defer(PgBusMessage(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=5)
+    assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=5)
 
     delay = await db.fetchval(
         "SELECT scheduled_at - LOCALTIMESTAMP FROM pgbus.message WHERE queue_name = $1", queue)
@@ -54,7 +53,7 @@ async def test_duplicate_payload_is_rejected_when_prevent_duplication(bus, db, p
 
 async def test_send_publish_defer_reuse_the_pooled_connection(db, prefix):
     """P0-9: the connection goes back to the pool instead of being closed and re-opened."""
-    bus = await PgBus.from_connection_string(POSTGRES_URL, min_pool_size=1, max_pool_size=1)
+    bus = await Bus.from_connection_string(POSTGRES_URL, min_pool_size=1, max_pool_size=1)
     try:
         queue, topic = prefix + "pool", prefix + "pooltopic"
         await register(bus, registration(queue, "ok_handler", topic_name=topic))
@@ -62,8 +61,8 @@ async def test_send_publish_defer_reuse_the_pooled_connection(db, prefix):
 
         await bus.send(queue, "msg", payload="a")
         await bus.publish(topic, payload="b")
-        await bus.defer(PgBusMessage(queue_name=queue, message_type="msg", payload="c"), minutes_in_future=1)
+        await bus.defer(Message(queue_name=queue, message_type="msg", payload="c"), minutes_in_future=1)
 
         assert await bus.pool.fetchval("SELECT pg_backend_pid()") == pid_before
     finally:
-        await bus.pool.close()
+        await bus.close()

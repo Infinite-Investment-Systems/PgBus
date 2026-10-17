@@ -1,9 +1,10 @@
-from infsystems.pgbus.bus_model import (HandlerTimeoutError, NoRetryException, PgBusRegistration, PgBusHostSettings,
-                                        PgBusMessage)
-import infsystems.pgbus.pgbus_listener as pgbus_listener
-from infsystems.pgbus.PgBusSubProcessFork import PgBusSubProcessFork
-from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
-from infsystems.pgbus.PgBus import PgBus
+"""The consumer side: listen on queues and run handlers."""
+from pgbus.exceptions import HandlerTimeout, NoRetry, RegistrationNotFound
+from pgbus.models import HostSettings, Message, Registration
+import pgbus.listener as pgbus_listener
+from pgbus.process_pool import SubProcessRunner
+from pgbus.context import HandlerContext
+from pgbus.bus import Bus
 from typing import Any
 import logging
 import asyncio
@@ -22,11 +23,11 @@ if sys.version_info < (3, 11, 0):
 else:
     from asyncio import timeout as _timeout
 
-class PgBusHost:
+class Host:
     def __init__(self,
-                 bus: PgBus,
+                 bus: Bus,
                  connection_string_bypassed_pgbouncer: str,
-                 setting: PgBusHostSettings | None = None,
+                 setting: HostSettings | None = None,
                  context_object_in_proc: Any|None = None,
                  logger: logging.Logger | None = None):
 
@@ -35,7 +36,7 @@ class PgBusHost:
         self._logger = logger or logging.getLogger(__name__)
 
         if not setting:
-            self._setting = PgBusHostSettings()
+            self._setting = HostSettings()
         else:
             self._setting = setting
 
@@ -77,31 +78,31 @@ class PgBusHost:
     def _pool_connection(self):
         return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
 
-    async def _get_registration_for_message(self, message: PgBusMessage,
-                                            conn: asyncpg.connection.Connection | None = None) -> PgBusRegistration:
-        map_key = PgBus.get_registration_map_key(message.queue_name, message.message_type)
+    async def _get_registration_for_message(self, message: Message,
+                                            conn: asyncpg.connection.Connection | None = None) -> Registration:
+        map_key = Bus.get_registration_map_key(message.queue_name, message.message_type)
         if map_key not in self._bus.registration_map:
             # On the worker's own connection: a worker never needs a second pool connection.
             await self._bus.build_registration_map(conn)
             if map_key not in self._bus.registration_map:
-                raise NoRetryException(f'The message_type@queue_name "{map_key}" is not registered!')
+                raise NoRetry(f'The message_type@queue_name "{map_key}" is not registered!')
         return self._bus.registration_map[map_key]
 
-    async def _process_message(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
+    async def _process_message(self, message: Message, conn: asyncpg.connection.Connection) -> None:
         self._logger.debug('Processing message %s (%s@%s, correlation key %s)',
                            message.key, message.message_type, message.queue_name, message.correlation_key)
 
         registration = await self._get_registration_for_message(message, conn)
 
         if registration.run_as_subprocess:
-            context = PgBusHandlerContext(setting=self._setting)
-            sub_processor = PgBusSubProcessFork()
+            context = HandlerContext(setting=self._setting)
+            sub_processor = SubProcessRunner()
             await sub_processor.run(context=context,
                                     message=message,
                                     handler_function=registration.handler_function)
         else:
-            processor = PgBusHost.import_from_string(registration.handler_function)
-            context = PgBusHandlerContext(setting=self._setting,
+            processor = Host.import_from_string(registration.handler_function)
+            context = HandlerContext(setting=self._setting,
                                           bus=self._bus,
                                           shared_pg_connection=conn,
                                           context_object_in_proc=self._context_object_in_proc)
@@ -141,7 +142,7 @@ class PgBusHost:
     async def aclose(self) -> None:
         await self.stop()
 
-    async def __aenter__(self) -> "PgBusHost":
+    async def __aenter__(self) -> "Host":
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -186,7 +187,7 @@ class PgBusHost:
         start_task.result()
 
     async def _add_to_message_log(self,
-                                  message: PgBusMessage,
+                                  message: Message,
                                   conn: asyncpg.connection.Connection,
                                   error_message: str|None = None):
 
@@ -207,7 +208,7 @@ class PgBusHost:
             message.dequeued_at, error_message)
 
     async def _delete_message(self,
-                              message: PgBusMessage,
+                              message: Message,
                               conn: asyncpg.connection.Connection):
         await conn.execute(
             """DELETE FROM pgbus.message WHERE key=$1""",
@@ -215,7 +216,7 @@ class PgBusHost:
         self._logger.debug(f'Message with key of {message.key} has been deleted.')
 
     async def _move_to_dead_letter(self,
-                                   message: PgBusMessage,
+                                   message: Message,
                                    error_message: str,
                                    conn: asyncpg.connection.Connection):
         await conn.execute(
@@ -252,7 +253,7 @@ class PgBusHost:
 
     async def _pull_and_lock(self,
                              queue_name: str,
-                             conn: asyncpg.connection.Connection) -> PgBusMessage | None:
+                             conn: asyncpg.connection.Connection) -> Message | None:
 
         self.status = f'Last pull at: {datetime.datetime.now(datetime.timezone.utc)}'
 
@@ -287,20 +288,20 @@ class PgBusHost:
             self._logger.debug(f'No messages were found in {queue_name}')
             return None
         self._logger.debug(f'Pulled the following message: {row}')
-        return PgBusMessage.model_construct(**row)
+        return Message.model_construct(**row)
 
-    async def register(self, registration: PgBusRegistration) -> None:
+    async def register(self, registration: Registration) -> None:
 
-        proc_func = PgBusHost.import_from_string(registration.handler_function)
+        proc_func = Host.import_from_string(registration.handler_function)
         # noinspection PyTypeChecker
         func_signature = inspect.signature(proc_func)
         param_dict = dict(func_signature.parameters)
         if ('context' not in param_dict or
                 'message' not in param_dict or
-                'PgBusHandlerContext' not in str(param_dict['context']) or
-                'PgBusMessage' not in str(param_dict['message'])):
+                'HandlerContext' not in str(param_dict['context']) or
+                'Message' not in str(param_dict['message'])):
             raise ValueError(('The handler_function should include an async method with the following parameters: '
-                              'context: PgHandlerContext, message: PgBusMessage'))
+                              'context: PgHandlerContext, message: Message'))
 
         async with self._pool_connection() as conn:
             await conn.execute(
@@ -335,13 +336,15 @@ class PgBusHost:
                 self._logger.warning(f'Queue {queue_name} has not been registered before!')
                 queue_list.remove(queue_name)
 
-    def connect_func(self) -> pgbus_listener.ConnectFunc:
-        async def _connect() -> asyncpg.Connection:
+    def connect_func(self, queue_list: list[str]) -> pgbus_listener.ConnectFunc:
+        # Postgres truncates application_name to 63 bytes.
+        application_name = 'pgbus-host-' + '-'.join(queue_list)
 
+        async def _connect() -> asyncpg.Connection:
             return await asyncpg.connect(
                 self._connection_string,
                 statement_cache_size=0,
-                server_settings={'application_name': f"PgBusHost"},
+                server_settings={'application_name': application_name},
                 timeout=5,
                 command_timeout=10)
 
@@ -370,7 +373,7 @@ class PgBusHost:
         self._queue_semaphores = {q: asyncio.Semaphore(workers_per_queue) for q in queue_list}
         self._wake_pending = {q: False for q in queue_list}
 
-        listener = pgbus_listener.NotificationListener(self.connect_func())
+        listener = pgbus_listener.NotificationListener(self.connect_func(queue_list))
 
         self._logger.debug(f'Starting {len(queue_list)} listeners now...')
 
@@ -506,7 +509,7 @@ class PgBusHost:
             await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
             raise
 
-    async def _process_message_with_timeout(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
+    async def _process_message_with_timeout(self, message: Message, conn: asyncpg.connection.Connection) -> None:
         limit = self._setting.handler_timeout_seconds
         if not limit:
             await self._process_message(message, conn)
@@ -518,11 +521,11 @@ class PgBusHost:
             expired = cm.expired() if callable(cm.expired) else cm.expired
             if not expired:
                 raise  # the handler's own TimeoutError, not ours
-            raise HandlerTimeoutError(
+            raise HandlerTimeout(
                 f'Handler for message {message.key} ({message.message_type}@{message.queue_name}) '
                 f'did not finish within {limit} s') from ex
 
-    async def _handle_with_retries(self, message: PgBusMessage, conn: asyncpg.connection.Connection) -> None:
+    async def _handle_with_retries(self, message: Message, conn: asyncpg.connection.Connection) -> None:
         max_num_attempts = 1 if not self._setting.retry_count else self._setting.retry_count + 1
         attempt = 0
         while True:
@@ -530,7 +533,7 @@ class PgBusHost:
             try:
                 async with self._attempt_savepoint(conn):
                     await self._process_message_with_timeout(message.model_copy(deep=True), conn)
-            except (NoRetryException, NotImplementedError):
+            except (NoRetry, NotImplementedError):
                 await self._move_to_dead_letter(message, traceback.format_exc(), conn)
                 return
             except asyncio.CancelledError:

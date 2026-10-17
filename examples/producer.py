@@ -3,9 +3,9 @@ import asyncio
 import platform
 import os
 from dotenv import load_dotenv
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import *
+from pgbus import Bus
+from pgbus import Host, HostSettings, Registration
+from pgbus import Message
 
 
 async def main():
@@ -14,46 +14,46 @@ async def main():
     _logger = logging.getLogger('infinite')
     # coloredlogs.install(level='DEBUG', logger=_logger)
     conn_str = os.getenv('POSTGRES_URL')
-    pg_bus = await PgBus.from_connection_string(conn_str)
+    pg_bus = await Bus.from_connection_string(conn_str)
 
-    bus_host = PgBusHost(
+    bus_host = Host(
         bus=pg_bus,
         connection_string_bypassed_pgbouncer=conn_str,
         logger=_logger)
 
-    await bus_host.register(PgBusRegistration(
+    await bus_host.register(Registration(
         queue_name='test1',
         message_type='print',
         keep_log=True,
-        handler_function='TestHandler.run',
+        handler_function='examples.handlers.run',
         run_as_subprocess=False))
 
-    await bus_host.register(PgBusRegistration(
+    await bus_host.register(Registration(
         queue_name='test2',
         message_type='print',
         keep_log=True,
-        handler_function='TestHandler.run',
+        handler_function='examples.handlers.run',
         run_as_subprocess=False))
 
-    # await bus_host.register(PgBusRegistration(
+    # await bus_host.register(Registration(
     #     queue_name='test',
     #     message_type='raise',
     #     keep_log=True,
-    #     handler_function='TestHandler.run',
+    #     handler_function='examples.handlers.run',
     #     run_as_subprocess=False))
 
-    await bus_host.register(PgBusRegistration(
+    await bus_host.register(Registration(
         queue_name='test',
         message_type='sleep',
-        handler_function='TestHandler.run',
+        handler_function='examples.handlers.run',
         keep_log=True,
         run_as_subprocess=False))
 
-    await bus_host.register(PgBusRegistration(
+    await bus_host.register(Registration(
         queue_name='test',
         message_type='defer',
         keep_log=True,
-        handler_function='TestHandler.run', run_as_subprocess=False ) )
+        handler_function='examples.handlers.run', run_as_subprocess=False ) )
 
 
     for i in range(30):

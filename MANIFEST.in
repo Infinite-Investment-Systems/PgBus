@@ -1,6 +1,6 @@
 include README.md
 include LICENSE
 include THIRD_PARTY_NOTICES.md
-recursive-include infsystems/pgbus/database *.sql
+recursive-include pgbus/schema *.sql
 recursive-exclude * __pycache__
 recursive-exclude * *.py[co]

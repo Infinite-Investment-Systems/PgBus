@@ -2,7 +2,6 @@
 import asyncio
 import contextlib
 import os
-import pathlib
 import time
 import uuid
 from typing import Awaitable, Callable
@@ -11,14 +10,11 @@ import asyncpg
 import pytest
 from dotenv import find_dotenv, load_dotenv
 
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusRegistration
+from pgbus import Bus, Host, HostSettings, Registration, schema
 from tests import handlers
 
 load_dotenv(find_dotenv())
 POSTGRES_URL = os.getenv("POSTGRES_URL")
-SETUP_SQL = pathlib.Path(__file__).resolve().parents[1] / "infsystems" / "pgbus" / "database" / "setup.sql"
 # Test-only table that handlers write to through the shared connection, to observe what commits.
 SIDE_EFFECT_SQL = "CREATE TABLE IF NOT EXISTS public.pgbus_test_side_effect (queue_name TEXT NOT NULL, payload TEXT)"
 
@@ -33,14 +29,14 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(scope="session", autouse=True)
 def database_schema():
-    """Apply setup.sql once; it is idempotent."""
+    """Create the pgbus schema once; ensure() is idempotent."""
     if not POSTGRES_URL:
         return
 
     async def _apply():
         conn = await asyncpg.connect(POSTGRES_URL)
         try:
-            await conn.execute(SETUP_SQL.read_text())
+            await schema.ensure(conn)
             await conn.execute(SIDE_EFFECT_SQL)
         finally:
             await conn.close()
@@ -70,27 +66,27 @@ async def db(prefix):
 
 @pytest.fixture
 async def bus():
-    pg_bus = await PgBus.from_connection_string(POSTGRES_URL, max_pool_size=10)
+    pg_bus = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=10)
     try:
         yield pg_bus
     finally:
-        await pg_bus.pool.close()
+        await pg_bus.close()
 
 
 @pytest.fixture
 def settings():
-    return PgBusHostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
+    return HostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
 
 
-def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> PgBusRegistration:
+def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> Registration:
     kwargs.setdefault("keep_log", True)
     kwargs.setdefault("prevent_duplication", False)
-    return PgBusRegistration(queue_name=queue, message_type=message_type,
+    return Registration(queue_name=queue, message_type=message_type,
                              handler_function=f"tests.handlers.{handler}", **kwargs)
 
 
-async def register(bus: PgBus, *regs: PgBusRegistration) -> None:
-    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
+async def register(bus: Bus, *regs: Registration) -> None:
+    host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
     for reg in regs:
         await host.register(reg)
 
@@ -115,14 +111,14 @@ async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 
 
 
 async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
-    return await db.fetchval("SELECT pid FROM pg_stat_activity WHERE application_name = $1 LIMIT 1",
-                             "PgBusHost-" + "-".join(queues))
+    return await db.fetchval("SELECT pid FROM pg_stat_activity WHERE application_name = left($1, 63) LIMIT 1",
+                             "pgbus-host-" + "-".join(queues))
 
 
 @contextlib.asynccontextmanager
-async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], settings: PgBusHostSettings):
-    """Run PgBusHost.start() in the background until its listener connection is up."""
-    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+async def running_host(bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings):
+    """Run Host.start() in the background until its listener connection is up."""
+    host = Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
     task = await start_host(host, db, queues)
     try:
         yield host
@@ -131,7 +127,7 @@ async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], se
         await asyncio.wait_for(task, timeout=30)  # stop() makes start() return
 
 
-async def start_host(host: PgBusHost, db: asyncpg.Connection, queues: list[str]) -> asyncio.Task:
+async def start_host(host: Host, db: asyncpg.Connection, queues: list[str]) -> asyncio.Task:
     """Run host.start(queues) as a task and return it once the listener connection is up."""
     task = asyncio.create_task(host.start(list(queues)))
     assert await wait_until(lambda: _has_listener(db, queues, task)), "listener did not connect"

@@ -4,13 +4,13 @@ import time
 
 import pytest
 
-from infsystems.pgbus.PgBusHost import PgBusHost
+from pgbus import Host
 from tests import handlers
 from tests.conftest import POSTGRES_URL, count, listener_pid, register, registration, start_host, wait_until
 
 
 def new_host(bus, settings):
-    return PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+    return Host(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
 
 
 async def handler_started(queue):
