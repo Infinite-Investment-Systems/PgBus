@@ -70,5 +70,18 @@ The SQL is in `pgbus/schema/migrate_v1_to_v2.sql` inside the installed package i
 | `await host.register(PgBusRegistration(..., handler_function="pkg.mod.fn"))` | `host.register("queue", "type", fn, ...)` or `@registry.handler("queue", "type", ...)`; the host writes the registration when it starts (`await host.sync_registrations()` to do it earlier) |
 | `host.move_from_dead_letter(queue, type)` | `await bus.requeue_dead_letters(queue_name=..., message_type=...)`, `keys=[...]`, or `all=True` |
 | `SELECT error FROM pgbus.dead_letter` | `SELECT last_error FROM pgbus.dead_letter` |
+| `PgBusHostSettings(retry_count=3, retry_wait_time=2)`: waits of `retry_wait_time ** n`, slept with the message locked | `HostSettings(max_attempts=4, backoff_base_seconds=2, backoff_factor=2, max_backoff_seconds=300)`, or per registration `retry_policy=RetryPolicy(...)`; the message is rescheduled between attempts, nothing is held |
+| `timeout_in_minutes=1` | `poll_interval_seconds=60`, with adaptive polling (1 s after finding work, doubling up to the interval) |
+| `bus.defer(message, minutes_in_future=5)` | `bus.defer(message, timedelta(minutes=5))` or `bus.defer(message, 300)`; `bus.schedule(message, at)` for an aware datetime |
+| `PGBUS_RETRY_COUNT`, `PGBUS_TIMEOUT_IN_MINUTES` environment variables | `PGBUS_MAX_ATTEMPTS`, `PGBUS_POLL_INTERVAL_SECONDS`, ... |
+| `run_as_subprocess=True`: a new process and a `multiprocessing.Manager` per message | a recycled worker pool (`subprocess_pool_size`, `max_tasks_per_child`, `subprocess_max_rss_mb`), or `isolation="fresh"` for a process per message; always leased mode |
+
+Behaviour changes to be aware of:
+
+- **Notifications are sent after commit.** 0.x called `pg_notify` inside the sending transaction. 1.0 sends it after the commit, in a separate transaction. When PgBus owns the transaction this is automatic; when you pass `conn=` inside your own transaction, call `await bus.flush_notifications(conn)` after your `COMMIT`, or hosts only find the message on their next poll.
+- **Duplicate prevention is stricter and atomic.** It is enforced by a unique index, and it now applies to `defer` as well and to any message still in the queue (waiting, scheduled, retrying or being handled), where 0.x only compared deferred messages with deferred ones. A handler re-deferring its own payload (as the old `TestHandler.py` did) is dropped as a duplicate of itself; see [GUARANTEES.md](GUARANTEES.md#duplicate-prevention).
+- **`keep_log` defaults to `False`** in code and in the table.
+- **Sub-process handlers run in leased mode**: the message is claimed with a lease and no transaction is open while the child runs.
+- `send` returns `False` for a duplicate (or raises `DuplicateMessage` with `raise_on_duplicate=True`); `publish` returns the number of queues reached.
 
 Handlers no longer need type annotations; they are called as `handler(context, message)`. Sub-process handlers must be module-level functions (they are pickled by reference).

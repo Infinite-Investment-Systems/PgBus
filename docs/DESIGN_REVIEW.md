@@ -210,14 +210,19 @@ Status: done (2026-10-16). Each bullet names the commit that delivered it.
 
 ### Phase 2: 1.0 API and schema
 
-- Package rename to `pgbus`, snake_case modules, public `__init__`, exception hierarchy (P2-1, P1-9).
-- Code-side handler registry; `registration` table keeps routing metadata only (P0-3).
-- Schema v2: `TIMESTAMPTZ`, `UUID` keys, `payload_hash`, `attempts`, `locked_until`, indexes that exclude the lease columns, `fillfactor`, per-table autovacuum settings, `schema_version` table, migration script from v1 (P0-6, P1-5, P1-6, P1-7, section 7.2). `headers JSONB` deferred to 1.1.
-- Notify after commit in a notify-only transaction, empty payload, optional debounce, `notify_mode` including a notify-free adaptive poll (section 7.1).
-- Transactional and leased execution modes; retry by rescheduling (`scheduled_at`, `attempts`) instead of sleeping under lock; per-registration retry policy (P0-6, P1-1, P1-3).
-- Seconds-based polling and `timedelta` deferral (P1-11).
-- Registration cache TTL plus change notification (P1-4).
-- Subprocess execution via a recycled process pool (`max_tasks_per_child`), `isolation` setting per registration, optional RSS watchdog in the child, timeout with kill (P1-8, section 6).
+Status: done (2026-10-17). Each bullet names the commit that delivered it.
+
+- Done (`738faff`): package rename to `pgbus`, snake_case modules, public `__init__`, `PgBusError` hierarchy (`RegistrationNotFound`, `DuplicateMessage`, `HandlerTimeout`, `PoolAcquireTimeout`, `SchemaVersionMismatch`, `SubProcessHandlerError`, `NoRetry`), no more log-and-raise `RuntimeError`, `infsystems/` deleted without a shim, root scripts moved to `examples/`, `pgbus.__version__` as the single version source (P2-1, P1-9, P1-14, P2-2, P2-3, P2-13).
+- Done (`99d58cc`): code-side handler registry (`host.register(...)`, `@registry.handler(...)`); `registration` keeps routing metadata and retry policy columns only; unhandled registered types are warned about at start and dead-lettered with `NoRetry` (P0-3, P0-7, P2-10 `updated_at`).
+- Done (`ce8caa5`): schema v2 (`TIMESTAMPTZ`, `uuid` keys, `payload_hash`, `attempts`, `locked_until`, `first_failed_at`, `enqueued_at`, new indexes, `fillfactor` and autovacuum settings, `schema_version`), atomic duplicate prevention with `INSERT ... ON CONFLICT DO NOTHING`, dead letters keyed by the message key with `attempts`, `last_error`, `first_failed_at`, `requeue_dead_letters`, `message_log` identity key and indexes, `pgbus.schema.ensure/migrate` with `python -m pgbus.schema`, `docs/MIGRATION.md`, version check in bus and host (P0-6 storage, P1-5, P1-6, P1-7, P1-12 nullable priority, P2-12 setup path, section 7.2). Deviation: the duplicate-prevention index predicate is a per-row `deduplicate` flag (set from `prevent_duplication` at send time) instead of `locked_until IS NULL`, because section 7.2 requires the lease columns to appear in no index predicate (so lease updates stay HOT) and because rescheduling a leased message back to `locked_until = NULL` could otherwise violate the index. A message being handled therefore still counts as a duplicate.
+- Done (`df361da`): transactional and leased execution modes, retry by rescheduling (`attempts`, `scheduled_at`) with a per-queue wake timer, per-registration `RetryPolicy` with host defaults, lease renewal, expiry as visibility timeout, crash-loop dead-lettering after `max_attempts` expired leases, lease release on stop (P0-6, P1-1, P1-3, P2-11).
+- Done (`0aae39d`): `poll_interval_seconds` with adaptive polling (1 s after work, doubling to the interval), `defer(message, timedelta | float)`, `schedule(message, datetime)` (P1-11).
+- Done (`38a9e44`): NOTIFY after commit in a notify-only statement with `synchronous_commit` off, empty payload, one per queue, `flush_notifications(conn)` for caller-owned transactions, `notify_mode` (`after_commit`, `debounced`, `off`) on the bus and the host (section 7.1, P2-6).
+- Done (`d81543a`): registration cache TTL, `pgbus_registration_changed` notifications from `sync_registrations`, `set_registration_active` and `unregister`, hosts reloading their flags and waking their queues, pull without the registration join (P1-4, P1-12, P2-5).
+- Done (`c54c85f`): sub-process handlers in a persistent `ProcessPool` with `max_tasks_per_child`, `isolation` (`inproc`, `pool`, `fresh`), RSS-based recycling measured in the child, kill-and-replace on timeout, exit-code check, structured results, always leased (P1-8, P0-5, section 6).
+- Done: README rewritten for 1.0; `docs/GUARANTEES.md`, `docs/OPERATIONS.md` and `docs/MIGRATION.md` added (P2-8 in part, P2-12).
+- Tests: `tests/test_registry.py`, `test_schema.py` (including the v1-to-v2 migration of a database populated by the old `setup.sql`, and 20 parallel sends of one payload inserting one row), `test_execution.py` (handler writes commit and roll back with the delete, no lock or open transaction during a back-off, lease expiry, renewal and release), `test_polling.py`, `test_notify.py` (after-commit NOTIFY, `notify_mode="off"` delivering within the poll interval, debouncing), `test_registration_cache.py` and `test_process_pool.py` (recycling after `max_tasks_per_child`, RSS recycling, `fresh`, replacement after a timeout).
+- Still open from the review: headers JSONB (deferred to 1.1 by decision), metrics hooks and structured logging (Phase 3), CI, lint and type checking (Phase 4).
 
 ### Phase 3: operability
 
