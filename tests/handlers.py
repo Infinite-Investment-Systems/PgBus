@@ -127,3 +127,14 @@ async def sub_tick_handler(context: HandlerContext, message: Message) -> None:
 async def sub_no_retry_handler(context: HandlerContext, message: Message) -> None:
     _touch(message.payload, "no-retry")
     raise NoRetry("do not retry this one")
+
+
+async def leased_sleep_handler(context: HandlerContext, message: Message) -> None:
+    """For leased mode: records whether it got a connection, then sleeps for `payload` seconds."""
+    CALLS[message.queue_name].append("start")
+    CONNECTIONS[message.queue_name].append(context.connection)
+    await asyncio.sleep(float(message.payload))
+    CALLS[message.queue_name].append("done")
+
+
+CONNECTIONS: "collections.defaultdict[str, list]" = collections.defaultdict(list)

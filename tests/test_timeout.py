@@ -6,8 +6,8 @@ from tests import handlers
 from tests.conftest import count, register, registration, running_host, wait_until
 
 
-def timeout_settings(seconds: float, retry_count: int = 1) -> HostSettings:
-    return HostSettings(retry_count=retry_count, retry_wait_time=0.01, timeout_in_minutes=1,
+def timeout_settings(seconds: float, max_attempts: int = 2) -> HostSettings:
+    return HostSettings(max_attempts=max_attempts, backoff_base_seconds=0.01, timeout_in_minutes=1,
                              max_workers_per_queue=1, handler_timeout_seconds=seconds)
 
 
@@ -47,7 +47,7 @@ async def test_sub_process_handler_timeout_kills_the_child(bus, db, prefix, tmp_
     await register(bus, registration(queue, "sub_tick_handler", run_as_subprocess=True))
 
     # Generous enough to cover spawning the child and its Manager on Windows.
-    async with running_host(bus, db, [queue], timeout_settings(8, retry_count=0)):
+    async with running_host(bus, db, [queue], timeout_settings(8, max_attempts=1)):
         await bus.send(queue, "msg", payload=str(marker))
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=60)
 

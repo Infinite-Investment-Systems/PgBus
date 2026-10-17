@@ -12,7 +12,7 @@ import sys
 from typing import Awaitable, Callable, Iterator, Literal
 
 from pgbus.context import HandlerContext
-from pgbus.models import Message, Registration
+from pgbus.models import HostSettings, Message, Registration
 
 Handler = Callable[[HandlerContext, Message], Awaitable[None]]
 Isolation = Literal["inproc", "pool", "fresh"]
@@ -43,6 +43,21 @@ class RetryPolicy:
                 raise ValueError(f'{name} must not be negative')
         if self.backoff_factor is not None and self.backoff_factor < 1:
             raise ValueError('backoff_factor must be at least 1')
+
+    def resolve(self, defaults: HostSettings) -> RetryPolicy:
+        """This policy with every unset field taken from the host's settings."""
+        return RetryPolicy(
+            max_attempts=self.max_attempts if self.max_attempts is not None else defaults.max_attempts,
+            backoff_base_seconds=(self.backoff_base_seconds if self.backoff_base_seconds is not None
+                                  else defaults.backoff_base_seconds),
+            backoff_factor=self.backoff_factor if self.backoff_factor is not None else defaults.backoff_factor,
+            max_backoff_seconds=(self.max_backoff_seconds if self.max_backoff_seconds is not None
+                                 else defaults.max_backoff_seconds))
+
+    def backoff_seconds(self, failed_attempt: int) -> float:
+        """The wait after failed attempt number `failed_attempt` (1-based) of a resolved policy."""
+        delay = self.backoff_base_seconds * self.backoff_factor ** (failed_attempt - 1)
+        return min(delay, self.max_backoff_seconds)
 
 
 @dataclasses.dataclass

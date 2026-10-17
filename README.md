@@ -110,6 +110,7 @@ await bus.defer(msg, minutes_in_future=5)
 - `run_as_subprocess=True` runs the handler in a new Python process (`multiprocessing.Process`, spawned rather than forked on Windows and macOS) for isolation. The handler then gets no bus and no shared connection, so its work is not part of the dequeue transaction; on spawn platforms the host script's entry point must be guarded with `if __name__ == "__main__":`. Otherwise the handler runs in-process and can share the DB connection, and its transaction, via `context.connection`.
 - `prevent_duplication=True` rejects enqueues with identical payload/queue/message_type already pending.
 - `keep_log=True` writes to `pgbus.message_log` after processing.
+- `execution_mode="transactional"` (the default in-process) runs the handler inside the transaction that dequeues the message; `execution_mode="leased"` (always used for sub-process handlers) claims the message with a lease (`locked_until`, renewed while the handler runs), runs the handler with no transaction open and settles the message in a second short transaction. A leased message whose host dies becomes visible again when its lease expires.
 
 ## Writing in-process handlers
 - Each attempt runs inside a savepoint of the worker's transaction. If the attempt raises (including a database error on `context.connection`), its writes are rolled back before the retry or the dead letter, so only the successful attempt's writes commit, together with the message log entry and the removal of the message. A handler that catches a database error and returns normally still counts as failed, because the transaction is left aborted.
@@ -132,14 +133,14 @@ Every pool acquire is bounded: `Bus(..., acquire_timeout=30)` / `Bus.from_connec
 
 ## Settings
 `HostSettings` (can be passed to `Host`):
-- `retry_count` (default 3): number of retries after the first failed attempt, so a message is tried `retry_count + 1` times before it moves to the dead-letter queue.
-- `retry_wait_time` (default 2): base of the exponential back-off between attempts, in seconds. The wait before retry *n* is `retry_wait_time ** n`, so the default waits 2, 4 and 8 seconds. The message stays locked, inside its transaction, while the host waits.
+- `max_attempts` (default 4), `backoff_base_seconds` (default 2), `backoff_factor` (default 2), `max_backoff_seconds` (default 300): the default retry policy. A message is attempted at most `max_attempts` times; after failed attempt *n* it is rescheduled `min(backoff_base_seconds * backoff_factor ** (n - 1), max_backoff_seconds)` seconds later, without holding a lock or a transaction in between. A registration can override any of them with `retry_policy=RetryPolicy(...)`.
+- `lease_seconds` (default 60): how long a leased-mode claim lasts. The host renews it while the handler runs, so this is how long a message stays invisible after its host died.
 - `timeout_in_minutes` (default 1, minimum 1): how long a queue may go without a notification before the host polls it anyway. This is also the worst-case latency for deferred messages and for messages requeued from the dead-letter queue, because neither sends a notification when it becomes due.
 - `max_workers_per_queue` (default 1): the most workers a queue runs at once. Workers are added as backlog is found, up to this limit.
-- `handler_timeout_seconds` (default `None`, no limit): limit for one handler attempt. An attempt that runs longer is cancelled (its writes roll back; a sub-process handler's child is killed) and counts as a failed attempt, so it is retried and eventually dead-lettered with a `HandlerTimeout`.
+- `handler_timeout_seconds` (default `None`, no limit): limit for one handler attempt. An attempt that runs longer is cancelled (its writes roll back; a sub-process handler's child is killed) and counts as a failed attempt, so it is rescheduled and eventually dead-lettered with a `HandlerTimeout`.
 - `pool_acquire_timeout_seconds` (default 30): how long the host waits for a pool connection before raising `PoolAcquireTimeout`.
 
-Settings can also come from environment variables with the `PGBUS_` prefix, for example `PGBUS_RETRY_COUNT=5`.
+Settings can also come from environment variables with the `PGBUS_` prefix, for example `PGBUS_MAX_ATTEMPTS=5`.
 
 ## Operational notes
 - The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.

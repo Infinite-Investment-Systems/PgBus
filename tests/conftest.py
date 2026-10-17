@@ -60,8 +60,9 @@ async def db(prefix):
         for table in ("pgbus.message", "pgbus.dead_letter", "pgbus.message_log", "pgbus.registration",
                       "public.pgbus_test_side_effect"):
             await conn.execute(f"DELETE FROM {table} WHERE queue_name LIKE $1", prefix + "%")
-        for queue in [q for q in handlers.CALLS if q.startswith(prefix)]:
-            del handlers.CALLS[queue]
+        for record in (handlers.CALLS, handlers.CONNECTIONS):
+            for queue in [q for q in record if q.startswith(prefix)]:
+                del record[queue]
         await conn.close()
 
 
@@ -76,7 +77,7 @@ async def bus():
 
 @pytest.fixture
 def settings():
-    return HostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
+    return HostSettings(max_attempts=3, backoff_base_seconds=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
 
 
 # The handlers of the running test; every host the test creates uses this registry.

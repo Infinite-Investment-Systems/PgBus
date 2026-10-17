@@ -1,27 +1,50 @@
 """The consumer side: listen on queues and run handlers."""
-from pgbus.exceptions import HandlerTimeout, NoRetry
-from pgbus.models import HostSettings, Message
-from pgbus.registry import Handler, HandlerRegistration, Registry
-import pgbus.listener as pgbus_listener
-from pgbus.process_pool import SubProcessRunner
-from pgbus.context import HandlerContext
-from pgbus.bus import Bus
-from typing import Any
-import logging
+from __future__ import annotations
+
 import asyncio
 import contextlib
-import asyncpg
+import logging
 import signal
 import sys
 import traceback
+from typing import Any
+
+import asyncpg
+
+import pgbus.listener as pgbus_listener
+from pgbus.bus import Bus
+from pgbus.context import HandlerContext
+from pgbus.exceptions import HandlerTimeout, NoRetry
+from pgbus.models import HostSettings, Message
+from pgbus.process_pool import SubProcessRunner
+from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
 
 if sys.version_info < (3, 11, 0):
     from async_timeout import timeout as _timeout
 else:
     from asyncio import timeout as _timeout
 
+# A retry timer fires this much after the message is due, so a host clock slightly ahead of the database's
+# does not pull it a moment too early.
+_RETRY_WAKE_MARGIN_SECONDS = 0.05
+
+
 class Host:
-    """Consumes queues: listens for notifications, pulls messages and runs the registered handlers."""
+    """Consumes queues: listens for notifications, pulls messages and runs the registered handlers.
+
+    Each registration runs in one of two execution modes:
+
+    - transactional (the default in-process): the worker locks the message in a transaction and runs the
+      handler inside it, in a savepoint. The handler's writes through context.connection, the message log
+      and the delete commit together. A failed attempt is rolled back to the savepoint, and the message is
+      rescheduled (attempts + 1, scheduled_at = now + back-off) in the same short transaction, so no lock is
+      held while it waits for its next attempt.
+    - leased (required for sub-process handlers): the worker claims the message in a short transaction
+      (attempts + 1, locked_until = now + lease) and runs the handler with no transaction open, renewing the
+      lease meanwhile. A second short transaction deletes, reschedules or dead-letters the message. If the
+      host dies, the lease expires and the message becomes visible again; after max_attempts such expiries
+      it is dead-lettered without running.
+    """
 
     def __init__(self,
                  bus: Bus,
@@ -46,14 +69,16 @@ class Host:
         self._setting = settings or HostSettings()
         self.registry = registry if registry is not None else Registry()
         self._bus = bus
-        self._termination_requested = False
-        self._puller_tasks = list()
         self._state = state
+        self._termination_requested = False
+        self._puller_tasks: list[asyncio.Task] = []
         self._queue_semaphores: dict[str, asyncio.Semaphore] = {}
         # Set by the notification handler, cleared by a worker right before it pulls. A worker that finds the
         # queue empty re-pulls instead of exiting when it is set, so a notification that arrived while every
         # permit was held is never lost.
         self._wake_pending: dict[str, bool] = {}
+        # Per queue, the timer that wakes it when its earliest rescheduled retry is due.
+        self._retry_timers: dict[str, asyncio.TimerHandle] = {}
         self._listener_task: asyncio.Task | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
@@ -73,33 +98,22 @@ class Host:
     def _pool_connection(self):
         return self._bus.connection(timeout=self._setting.pool_acquire_timeout_seconds)
 
-    def _entry_for(self, message: Message) -> HandlerRegistration:
-        entry = self.registry.get(message.queue_name, message.message_type)
-        if entry is None:
-            raise NoRetry(f'This host has no handler for {message.message_type}@{message.queue_name}')
-        return entry
-
-    async def _process_message(self, message: Message, conn: asyncpg.connection.Connection) -> None:
-        self._logger.debug('Processing message %s (%s@%s, correlation key %s)',
-                           message.key, message.message_type, message.queue_name, message.correlation_key)
-        entry = self._entry_for(message)
-        if entry.run_as_subprocess:
-            context = HandlerContext(settings=self._setting)
-            await SubProcessRunner().run(context=context, message=message, handler=entry.handler)
-        else:
-            context = HandlerContext(settings=self._setting, bus=self._bus, connection=conn, state=self._state)
-            await entry.handler(context, message)
-        self._logger.debug('Handled message %s', message.key)
+    # ----------------------------------------------------------------------------------------------------------
+    # Lifecycle
 
     async def stop(self, graceful_timeout: float = 30) -> None:
         """Stop the host and make start() return.
 
         No new workers are launched and the listener is cancelled. In-flight handlers get up to
-        `graceful_timeout` seconds to finish; whatever is still running then is cancelled, which rolls its
-        transaction back and leaves the message in the queue. Calling stop() more than once is harmless.
+        `graceful_timeout` seconds to finish; whatever is still running then is cancelled: a transactional
+        handler's transaction rolls back, a leased handler's claim is released, and the message stays in the
+        queue. Calling stop() more than once is harmless.
         """
         self._termination_requested = True
         self._stopping.set()
+        for timer in self._retry_timers.values():
+            timer.cancel()
+        self._retry_timers.clear()
 
         listener_task = self._listener_task
         if listener_task is not None and not listener_task.done():
@@ -114,7 +128,7 @@ class Host:
             _, pending = await asyncio.wait(tasks, timeout=graceful_timeout)
             if pending:
                 self._logger.warning('Cancelling %d worker(s) still running after %s s; '
-                                     'their messages are rolled back and stay queued', len(pending), graceful_timeout)
+                                     'their messages stay queued', len(pending), graceful_timeout)
                 for t in pending:
                     t.cancel()
                 await asyncio.wait(pending)
@@ -123,7 +137,7 @@ class Host:
     async def aclose(self) -> None:
         await self.stop()
 
-    async def __aenter__(self) -> "Host":
+    async def __aenter__(self) -> Host:
         return self
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
@@ -137,14 +151,14 @@ class Host:
         and the interruption is re-raised.
         """
         loop = asyncio.get_running_loop()
-        start_task = asyncio.create_task(self.start(queue_list), name='PgBusHost.start')
+        start_task = asyncio.create_task(self.start(queue_list), name='pgbus.host.start')
         stop_task: asyncio.Task | None = None
 
         def _request_stop() -> None:
             nonlocal stop_task
             if stop_task is None:
                 self._logger.info('Stop signal received; stopping the host')
-                stop_task = asyncio.create_task(self.stop(graceful_timeout), name='PgBusHost.stop')
+                stop_task = asyncio.create_task(self.stop(graceful_timeout), name='pgbus.host.stop')
 
         installed = []
         for sig in (signal.SIGINT, signal.SIGTERM):
@@ -166,73 +180,6 @@ class Host:
         if stop_task is not None:
             await stop_task
         start_task.result()
-
-    async def _add_to_message_log(self,
-                                  message: Message,
-                                  conn: asyncpg.connection.Connection,
-                                  error_message: str | None = None):
-        entry = self.registry.get(message.queue_name, message.message_type)
-        if entry is None or not entry.registration.keep_log:
-            return
-        await conn.execute(
-            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, priority, correlation_key,
-                                             error, attempts, enqueued_at, scheduled_at, dequeued_at, processed_at)
-               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, STATEMENT_TIMESTAMP())""",
-            message.key, message.queue_name, message.message_type, message.payload, message.priority,
-            message.correlation_key, error_message, message.attempts, message.enqueued_at, message.scheduled_at,
-            message.dequeued_at)
-
-    async def _delete_message(self,
-                              message: Message,
-                              conn: asyncpg.connection.Connection):
-        await conn.execute("DELETE FROM pgbus.message WHERE key=$1", message.key)
-        self._logger.debug('Message %s has been deleted', message.key)
-
-    async def _move_to_dead_letter(self,
-                                   message: Message,
-                                   error_message: str,
-                                   conn: asyncpg.connection.Connection):
-        """Copy the message, with its own key, to pgbus.dead_letter, log it and delete it from the queue."""
-        await conn.execute(
-            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, priority, correlation_key,
-                                             enqueued_at, scheduled_at, dequeued_at, attempts, last_error,
-                                             first_failed_at)
-               SELECT key, queue_name, message_type, payload, priority, correlation_key, enqueued_at,
-                      scheduled_at, $2, $3, $4, COALESCE(first_failed_at, STATEMENT_TIMESTAMP())
-               FROM pgbus.message
-               WHERE key = $1
-               ON CONFLICT (key) DO UPDATE
-               SET attempts = EXCLUDED.attempts, last_error = EXCLUDED.last_error,
-                   dequeued_at = EXCLUDED.dequeued_at, captured_at = STATEMENT_TIMESTAMP()""",
-            message.key, message.dequeued_at, message.attempts, error_message)
-        self._logger.warning(
-            'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s)',
-            message.key, message.message_type, message.queue_name, message.attempts)
-        await self._add_to_message_log(message, conn, error_message)
-        await self._delete_message(message, conn)
-
-    async def _pull_and_lock(self,
-                             queue_name: str,
-                             conn: asyncpg.connection.Connection) -> Message | None:
-        # No UPDATE: the row lock alone claims the message, and the dequeue time is the statement time.
-        row = await conn.fetchrow(
-            """SELECT m.key, m.queue_name, m.message_type, m.payload, m.priority, m.correlation_key,
-                      m.enqueued_at, m.scheduled_at, m.attempts, STATEMENT_TIMESTAMP() AS dequeued_at
-               FROM pgbus.message m
-               INNER JOIN pgbus.registration r
-                       ON r.queue_name = m.queue_name AND r.message_type = m.message_type
-               WHERE m.queue_name = $1
-                 AND r.is_active
-                 AND m.scheduled_at <= STATEMENT_TIMESTAMP()
-               ORDER BY m.priority DESC, m.key
-               FOR UPDATE OF m SKIP LOCKED
-               LIMIT 1""",
-            queue_name)
-        if not row:
-            self._logger.debug('No messages were found in %s', queue_name)
-            return None
-        self._logger.debug('Pulled message %s from %s', row['key'], queue_name)
-        return Message.model_construct(**row)
 
     async def sync_registrations(self) -> None:
         """Upsert the routing metadata of every registered handler into pgbus.registration."""
@@ -307,13 +254,13 @@ class Host:
         queue_list = await self._select_queues(self.registry.queues() if queue_list is None else list(queue_list))
 
         if not queue_list:
-            self._logger.warning('There was no registered queues in the provided list !')
+            self._logger.warning('None of the requested queues has a handler in this host')
             return
 
         if self._termination_requested:
             return
 
-        self._logger.info(f'Starting the listeners for {queue_list} queues.')
+        self._logger.info('Starting the host for queues %s', queue_list)
 
         workers_per_queue = max(1, self._setting.max_workers_per_queue)
         self._check_pool_size(len(queue_list), workers_per_queue)
@@ -321,9 +268,6 @@ class Host:
         self._wake_pending = {q: False for q in queue_list}
 
         listener = pgbus_listener.NotificationListener(self.connect_func(queue_list))
-
-        self._logger.debug(f'Starting {len(queue_list)} listeners now...')
-
         listening = asyncio.Event()
         self._listener_task = listener_task = asyncio.create_task(
             listener.run(
@@ -333,7 +277,7 @@ class Host:
                 max_concurrency_per_channel=workers_per_queue,
                 ready=listening,
             ),
-            name='PgBusHost.listener')
+            name='pgbus.host.listener')
         try:
             # LISTEN first, then drain what was posted while no listener existed: a message sent in between
             # is then either seen by the drain or announced by a notification.
@@ -382,25 +326,39 @@ class Host:
         finally:
             ready.cancel()
 
-    def _create_notification_handler(
-            self,
-            queue_name: str) -> pgbus_listener.NotificationHandler:
-        _queue_name = queue_name
+    # ----------------------------------------------------------------------------------------------------------
+    # Wake-ups and workers
 
-        async def notification_handler(notification: pgbus_listener.Notification) -> None:
-            if notification.channel != _queue_name:
-                raise Exception(f'notification for {notification.channel} is dispatched for {_queue_name} handler!')
-            if isinstance(notification, pgbus_listener.Timeout):
-                self._logger.debug(notification)
-
-            await self._wake(_queue_name)
-            self._logger.debug(f"Notification for {queue_name} has been received.")
+    def _create_notification_handler(self, queue_name: str) -> pgbus_listener.NotificationHandler:
+        async def notification_handler(notification: pgbus_listener.NotificationOrTimeout) -> None:
+            self._logger.debug('Wake-up for %s: %s', queue_name, notification)
+            await self._wake(queue_name)
 
         return notification_handler
 
     async def _wake(self, queue_name: str) -> None:
         self._wake_pending[queue_name] = True
         await self._start_worker_if_available(queue_name)
+
+    def _wake_later(self, queue_name: str, delay: float) -> None:
+        """Wake the queue in `delay` seconds, when a rescheduled retry becomes due (earliest timer wins)."""
+        if self._termination_requested:
+            return
+        loop = asyncio.get_running_loop()
+        when = loop.time() + delay + _RETRY_WAKE_MARGIN_SECONDS
+        timer = self._retry_timers.get(queue_name)
+        if timer is not None and not timer.cancelled() and timer.when() <= when:
+            return
+        if timer is not None:
+            timer.cancel()
+
+        def fire() -> None:
+            self._retry_timers.pop(queue_name, None)
+            if not self._termination_requested:
+                task = asyncio.ensure_future(self._wake(queue_name))
+                task.add_done_callback(lambda t: t.cancelled() or t.exception())
+
+        self._retry_timers[queue_name] = loop.call_at(when, fire)
 
     async def _start_worker_if_available(self, queue_name: str) -> None:
         semaphore = self._queue_semaphores[queue_name]
@@ -417,10 +375,7 @@ class Host:
         if self._termination_requested:
             semaphore.release()
             return
-        task = asyncio.create_task(
-            self._process_messages(queue_name, semaphore),
-            name=f"PgBusHost.{queue_name}"
-        )
+        task = asyncio.create_task(self._process_messages(queue_name, semaphore), name=f'pgbus.host.{queue_name}')
         self._puller_tasks.append(task)
         task.add_done_callback(lambda t: self._on_worker_done(t, queue_name))
 
@@ -433,12 +388,177 @@ class Host:
         if exception is not None:
             self._logger.error('Worker for queue %s failed', queue_name, exc_info=exception)
 
+    async def _process_messages(self, queue_name: str, semaphore: asyncio.Semaphore | None = None):
+        exited_normally = False
+        try:
+            async with self._pool_connection() as conn:
+                # Loop until the queue has nothing due.
+                while not self._termination_requested:
+                    # Any notification from here on is either visible to the pull below or seen in the check
+                    # after it.
+                    self._wake_pending[queue_name] = False
+                    found = await self._process_next(queue_name, conn)
+                    if not found and not self._wake_pending.get(queue_name, False):
+                        exited_normally = True
+                        return
+        finally:
+            if semaphore:
+                semaphore.release()
+                # A notification during the awaits after the wake check above (returning the connection to the
+                # pool) found the permit still held and launched nothing; use the freed permit for it now. Any
+                # later notification finds the permit free and launches a worker itself.
+                if exited_normally and self._wake_pending.get(queue_name, False) and not self._termination_requested:
+                    await self._start_worker_if_available(queue_name)
+
+    # ----------------------------------------------------------------------------------------------------------
+    # One message
+
+    async def _process_next(self, queue_name: str, conn: asyncpg.connection.Connection) -> bool:
+        """Pull and handle one message; False when nothing was due."""
+        leased: tuple[HandlerRegistration, RetryPolicy, Message] | None = None
+        async with conn.transaction():
+            message = await self._pull_and_lock(queue_name, conn)
+            if message is None:
+                return False
+            await self._start_worker_if_available(queue_name)
+            entry = self.registry.get(message.queue_name, message.message_type)
+            if entry is None:
+                message.attempts += 1
+                error = _format_exception(NoRetry(
+                    f'This host has no handler for {message.message_type}@{message.queue_name}'))
+                await self._move_to_dead_letter(message, error, conn)
+                return True
+            policy = entry.retry_policy.resolve(self._setting)
+            if entry.execution_mode == 'leased':
+                if message.attempts >= policy.max_attempts:
+                    # Every attempt so far ended with an expired lease: the handler (or its host) never
+                    # reported back, most likely because it crashed the process.
+                    await self._move_to_dead_letter(
+                        message, f'The lease expired {message.attempts} time(s) without a result; the handler '
+                                 f'probably crashed or hung its host. Not attempted again.', conn)
+                    return True
+                message.attempts += 1
+                await conn.execute(
+                    """UPDATE pgbus.message
+                       SET attempts = $2, locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
+                       WHERE key = $1""",
+                    message.key, message.attempts, self._lease_seconds(entry))
+                leased = (entry, policy, message)
+            else:
+                message.attempts += 1
+                await self._run_transactional(entry, policy, message, conn)
+        if leased is not None:
+            await self._run_leased(*leased, conn)
+        return True
+
+    async def _run_transactional(self, entry: HandlerRegistration, policy: RetryPolicy, message: Message,
+                                 conn: asyncpg.connection.Connection) -> None:
+        """Run the handler inside the worker's transaction; the caller commits."""
+        context = HandlerContext(settings=self._setting, bus=self._bus, connection=conn, state=self._state)
+        try:
+            async with self._attempt_savepoint(conn):
+                await self._call_handler(entry, context, message.model_copy(deep=True))
+        except asyncio.CancelledError:
+            self._logger.warning('Handling of message %s (%s@%s) was cancelled; it was rolled back',
+                                 message.key, message.message_type, message.queue_name)
+            raise
+        except Exception as ex:
+            await self._record_failure(message, policy, ex, _format_exception(ex), conn)
+            return
+        await self._add_to_message_log(message, conn)
+        await self._delete_message(message, conn)
+
+    async def _run_leased(self, entry: HandlerRegistration, policy: RetryPolicy, message: Message,
+                          conn: asyncpg.connection.Connection) -> None:
+        """Run the handler with no transaction open, then settle the claimed message in a short transaction."""
+        token = message.attempts  # identifies our claim: a new claim after expiry increments attempts
+        lock = asyncio.Lock()
+        renewal = asyncio.create_task(self._renew_lease(message, token, self._lease_seconds(entry), conn, lock),
+                                      name=f'pgbus.host.lease.{message.key}')
+        context = HandlerContext(settings=self._setting, bus=self._bus, state=self._state,
+                                 idle_connection=conn, idle_connection_lock=lock)
+        failure: tuple[Exception, str] | None = None
+        try:
+            try:
+                await self._call_handler(entry, context, message.model_copy(deep=True))
+            finally:
+                renewal.cancel()
+                await asyncio.wait({renewal})
+        except asyncio.CancelledError:
+            self._logger.warning('Handling of message %s (%s@%s) was cancelled; releasing its lease',
+                                 message.key, message.message_type, message.queue_name)
+            await self._release_lease(message, token, conn)
+            raise
+        except Exception as ex:
+            failure = (ex, _format_exception(ex))
+
+        async with conn.transaction():
+            owned = await conn.fetchval(
+                "SELECT TRUE FROM pgbus.message WHERE key = $1 AND attempts = $2 FOR UPDATE", message.key, token)
+            if not owned:
+                self._logger.warning('Message %s (%s@%s) was claimed again after its lease expired; this '
+                                     'attempt\'s outcome is discarded', message.key, message.message_type,
+                                     message.queue_name)
+                return
+            if failure is None:
+                await self._add_to_message_log(message, conn)
+                await self._delete_message(message, conn)
+            else:
+                await self._record_failure(message, policy, *failure, conn)
+
+    def _lease_seconds(self, entry: HandlerRegistration) -> float:
+        return entry.lease_seconds or self._setting.lease_seconds
+
+    async def _renew_lease(self, message: Message, token: int, lease_seconds: float,
+                           conn: asyncpg.connection.Connection, lock: asyncio.Lock) -> None:
+        """Extend the claim every lease_seconds / 3 while the handler runs (HOT update of locked_until)."""
+        while True:
+            await asyncio.sleep(lease_seconds / 3)
+            try:
+                async with lock:
+                    await conn.execute(
+                        """UPDATE pgbus.message SET locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
+                           WHERE key = $1 AND attempts = $2""",
+                        message.key, token, lease_seconds)
+            except (asyncpg.PostgresError, OSError):
+                self._logger.warning('Could not renew the lease of message %s', message.key, exc_info=True)
+
+    async def _release_lease(self, message: Message, token: int, conn: asyncpg.connection.Connection) -> None:
+        """Give a claimed message back at once (the attempt does not count), e.g. when the host stops."""
+        try:
+            async with _timeout(5):
+                await conn.execute(
+                    """UPDATE pgbus.message SET locked_until = NULL, attempts = attempts - 1
+                       WHERE key = $1 AND attempts = $2""",
+                    message.key, token)
+        except (Exception, asyncio.CancelledError):
+            self._logger.warning('Could not release the lease of message %s; it becomes visible again when the '
+                                 'lease expires', message.key, exc_info=True)
+
+    async def _record_failure(self, message: Message, policy: RetryPolicy, ex: Exception, error: str,
+                              conn: asyncpg.connection.Connection) -> None:
+        """Dead-letter the message, or reschedule it after its back-off; inside the caller's transaction."""
+        if isinstance(ex, NoRetry) or message.attempts >= policy.max_attempts:
+            await self._move_to_dead_letter(message, error, conn)
+            return
+        delay = policy.backoff_seconds(message.attempts)
+        await conn.execute(
+            """UPDATE pgbus.message
+               SET attempts = $2, scheduled_at = STATEMENT_TIMESTAMP() + $3 * interval '1 second',
+                   locked_until = NULL, first_failed_at = COALESCE(first_failed_at, STATEMENT_TIMESTAMP())
+               WHERE key = $1""",
+            message.key, message.attempts, delay)
+        self._logger.warning('Attempt %d of %d for message %s (%s@%s) failed; retrying in %.2f s: %s',
+                             message.attempts, policy.max_attempts, message.key, message.message_type,
+                             message.queue_name, delay, ex, exc_info=ex)
+        self._wake_later(message.queue_name, delay)
+
     @contextlib.asynccontextmanager
     async def _attempt_savepoint(self, conn: asyncpg.connection.Connection):
         """Run one handler attempt inside a savepoint of the worker's transaction.
 
         A failed attempt rolls back only its own writes, so the outer transaction stays usable for the
-        message log, the dead letter and the delete, and a failed attempt's partial writes never commit.
+        message log, the reschedule or the dead letter, and a failed attempt's partial writes never commit.
         """
         await conn.execute('SAVEPOINT pgbus_handler_attempt')
         try:
@@ -456,14 +576,15 @@ class Host:
             await conn.execute('ROLLBACK TO SAVEPOINT pgbus_handler_attempt')
             raise
 
-    async def _process_message_with_timeout(self, message: Message, conn: asyncpg.connection.Connection) -> None:
+    async def _call_handler(self, entry: HandlerRegistration, context: HandlerContext, message: Message) -> None:
+        """Run one attempt, in-process or in a sub-process, within handler_timeout_seconds."""
         limit = self._setting.handler_timeout_seconds
         if not limit:
-            await self._process_message(message, conn)
+            await self._invoke(entry, context, message)
             return
         try:
             async with _timeout(limit) as cm:
-                await self._process_message(message, conn)
+                await self._invoke(entry, context, message)
         except asyncio.TimeoutError as ex:
             expired = cm.expired() if callable(cm.expired) else cm.expired
             if not expired:
@@ -472,72 +593,87 @@ class Host:
                 f'Handler for message {message.key} ({message.message_type}@{message.queue_name}) '
                 f'did not finish within {limit} s') from ex
 
-    async def _handle_with_retries(self, message: Message, conn: asyncpg.connection.Connection) -> None:
-        max_num_attempts = 1 if not self._setting.retry_count else self._setting.retry_count + 1
-        attempt = 0
-        while True:
-            attempt += 1
-            message.attempts = attempt
-            try:
-                async with self._attempt_savepoint(conn):
-                    await self._process_message_with_timeout(message.model_copy(deep=True), conn)
-            except NoRetry:
-                await self._move_to_dead_letter(message, traceback.format_exc(), conn)
-                return
-            except asyncio.CancelledError:
-                self._logger.warning('Handling of message %s (%s@%s) was cancelled; it was rolled back',
-                                     message.key, message.message_type, message.queue_name)
-                raise
-            except Exception as ex:
-                if attempt >= max_num_attempts:
-                    await self._move_to_dead_letter(message, traceback.format_exc(), conn)
-                    return
-                self._logger.warning('Attempt #%d for message %s failed: %s', attempt, message.key, ex, exc_info=True)
-                await self._sleep_unless_stopping(self._setting.retry_wait_time ** attempt)
-                if self._termination_requested:
-                    self._logger.warning('Termination has been requested; message %s stays queued.', message.key)
-                    raise _RetryAbandoned()
-                continue
+    async def _invoke(self, entry: HandlerRegistration, context: HandlerContext, message: Message) -> None:
+        self._logger.debug('Handling message %s (%s@%s, attempt %d)',
+                           message.key, message.message_type, message.queue_name, message.attempts)
+        if entry.run_as_subprocess:
+            await SubProcessRunner().run(context=HandlerContext(settings=self._setting), message=message,
+                                         handler=entry.handler)
+        else:
+            await entry.handler(context, message)
 
-            await self._add_to_message_log(message, conn)
-            await self._delete_message(message, conn)
+    # ----------------------------------------------------------------------------------------------------------
+    # SQL
+
+    async def _pull_and_lock(self,
+                             queue_name: str,
+                             conn: asyncpg.connection.Connection) -> Message | None:
+        # No UPDATE: the row lock alone claims the message, and the dequeue time is the statement time. A row
+        # whose lease has expired is available again: that is the visibility timeout of leased mode.
+        row = await conn.fetchrow(
+            """SELECT m.key, m.queue_name, m.message_type, m.payload, m.priority, m.correlation_key,
+                      m.enqueued_at, m.scheduled_at, m.attempts, STATEMENT_TIMESTAMP() AS dequeued_at
+               FROM pgbus.message m
+               INNER JOIN pgbus.registration r
+                       ON r.queue_name = m.queue_name AND r.message_type = m.message_type
+               WHERE m.queue_name = $1
+                 AND r.is_active
+                 AND m.scheduled_at <= STATEMENT_TIMESTAMP()
+                 AND (m.locked_until IS NULL OR m.locked_until <= STATEMENT_TIMESTAMP())
+               ORDER BY m.priority DESC, m.key
+               FOR UPDATE OF m SKIP LOCKED
+               LIMIT 1""",
+            queue_name)
+        if not row:
+            self._logger.debug('No messages were found in %s', queue_name)
+            return None
+        self._logger.debug('Pulled message %s from %s', row['key'], queue_name)
+        return Message.model_construct(**row)
+
+    async def _add_to_message_log(self,
+                                  message: Message,
+                                  conn: asyncpg.connection.Connection,
+                                  error_message: str | None = None):
+        entry = self.registry.get(message.queue_name, message.message_type)
+        if entry is None or not entry.registration.keep_log:
             return
+        await conn.execute(
+            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, priority, correlation_key,
+                                             error, attempts, enqueued_at, scheduled_at, dequeued_at, processed_at)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, STATEMENT_TIMESTAMP())""",
+            message.key, message.queue_name, message.message_type, message.payload, message.priority,
+            message.correlation_key, error_message, message.attempts, message.enqueued_at, message.scheduled_at,
+            message.dequeued_at)
 
-    async def _sleep_unless_stopping(self, delay: float) -> None:
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self._stopping.wait(), timeout=delay)
+    async def _delete_message(self,
+                              message: Message,
+                              conn: asyncpg.connection.Connection):
+        await conn.execute("DELETE FROM pgbus.message WHERE key=$1", message.key)
+        self._logger.debug('Message %s has been deleted', message.key)
 
-    async def _process_messages(self, channel: str, semaphore: asyncio.Semaphore | None = None):
-        exited_normally = False
-        try:
-            async with self._pool_connection() as conn:
-                # looping to process all the existing messages in the queue
-                while not self._termination_requested:
-                    # Any notification from here on is either visible to the pull below or seen in the check
-                    # after it.
-                    self._wake_pending[channel] = False
-                    try:
-                        async with conn.transaction():
-                            # fetch the top row and lock, skip it is locked by another session and go to the next
-                            message = await self._pull_and_lock(channel, conn)
-                            if message:
-                                await self._start_worker_if_available(channel)
-                                await self._handle_with_retries(message, conn)
-                    except _RetryAbandoned:
-                        # Rolled back: the message stays in the queue for the next host.
-                        return
-                    if not message and not self._wake_pending.get(channel, False):
-                        exited_normally = True
-                        return
-        finally:
-            if semaphore:
-                semaphore.release()
-                # A notification during the awaits after the wake check above (returning the connection to the
-                # pool) found the permit still held and launched nothing; use the freed permit for it now. Any
-                # later notification finds the permit free and launches a worker itself.
-                if exited_normally and self._wake_pending.get(channel, False) and not self._termination_requested:
-                    await self._start_worker_if_available(channel)
+    async def _move_to_dead_letter(self,
+                                   message: Message,
+                                   error_message: str,
+                                   conn: asyncpg.connection.Connection):
+        """Copy the message, with its own key, to pgbus.dead_letter, log it and delete it from the queue."""
+        await conn.execute(
+            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, priority, correlation_key,
+                                             enqueued_at, scheduled_at, dequeued_at, attempts, last_error,
+                                             first_failed_at)
+               SELECT key, queue_name, message_type, payload, priority, correlation_key, enqueued_at,
+                      scheduled_at, $2, $3, $4, COALESCE(first_failed_at, STATEMENT_TIMESTAMP())
+               FROM pgbus.message
+               WHERE key = $1
+               ON CONFLICT (key) DO UPDATE
+               SET attempts = EXCLUDED.attempts, last_error = EXCLUDED.last_error,
+                   dequeued_at = EXCLUDED.dequeued_at, captured_at = STATEMENT_TIMESTAMP()""",
+            message.key, message.dequeued_at, message.attempts, error_message)
+        self._logger.warning(
+            'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s)',
+            message.key, message.message_type, message.queue_name, message.attempts)
+        await self._add_to_message_log(message, conn, error_message)
+        await self._delete_message(message, conn)
 
 
-class _RetryAbandoned(Exception):
-    """Raised inside the worker transaction to roll it back when a retry is abandoned because of stop()."""
+def _format_exception(ex: BaseException) -> str:
+    return ''.join(traceback.format_exception(type(ex), ex, ex.__traceback__))

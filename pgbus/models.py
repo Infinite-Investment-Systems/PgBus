@@ -49,16 +49,26 @@ class Registration(BaseModel):
 
 
 class HostSettings(BaseSettings):
-    retry_count: int = Field(default=3, ge=0)
-    retry_wait_time: float = Field(default=2)
+    """Host configuration. Every field can also come from a PGBUS_-prefixed environment variable."""
+
+    # Default retry policy, for registrations that do not set their own (see RetryPolicy). A message is
+    # attempted at most max_attempts times; the wait after failed attempt n is
+    # min(backoff_base_seconds * backoff_factor ** (n - 1), max_backoff_seconds).
+    max_attempts: int = Field(default=4, ge=1)
+    backoff_base_seconds: float = Field(default=2, ge=0)
+    backoff_factor: float = Field(default=2, ge=1)
+    max_backoff_seconds: float = Field(default=300, ge=0)
+    # Leased mode: how long a claim lasts. The host renews it every lease_seconds / 3 while the handler runs,
+    # so this is how long a message stays invisible after its host died.
+    lease_seconds: float = Field(default=60, gt=0)
     timeout_in_minutes: int = Field(default=1)
-    max_workers_per_queue: int = Field(default=1)
+    max_workers_per_queue: int = Field(default=1, ge=1)
     # Per-attempt limit for a handler, in seconds. An attempt that runs longer is cancelled (a sub-process
-    # handler's child is killed) and counts as a retryable failure. None means no limit.
+    # handler's child is killed) and counts as a failed attempt. None means no limit.
     handler_timeout_seconds: float | None = Field(default=None, gt=0)
     # Seconds the host waits for a free pool connection before raising PoolAcquireTimeout; None waits forever.
     pool_acquire_timeout_seconds: float | None = Field(default=30, gt=0)
 
-    # Only PGBUS_-prefixed environment variables (e.g. PGBUS_RETRY_COUNT) override these defaults.
+    # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_",
                                       case_sensitive=False)

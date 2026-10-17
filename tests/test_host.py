@@ -45,7 +45,7 @@ async def test_failing_handler_is_retried_then_dead_lettered(bus, db, prefix, se
         await bus.send(queue, "msg", payload="bad")
         assert await wait_until(lambda: count(db, "dead_letter", queue))
 
-    assert len(handlers.CALLS[queue]) == settings.retry_count + 1
+    assert len(handlers.CALLS[queue]) == settings.max_attempts
     error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "failing_handler always fails" in error
     assert await count(db, "message", queue) == 0
@@ -99,7 +99,7 @@ async def test_subprocess_exception_reaches_the_dead_letter(bus, db, prefix, set
         await bus.send(queue, "msg", payload=str(marker))
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
 
-    assert lines(marker) == ["raise"] * (settings.retry_count + 1)
+    assert lines(marker) == ["raise"] * settings.max_attempts
     error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "boom from the sub-process" in error
     assert "exited with code" not in error  # the child's own exception, not the exit-code wrapper
@@ -115,7 +115,7 @@ async def test_subprocess_that_exits_without_raising_is_not_a_success(bus, db, p
         await bus.send(queue, "msg", payload=str(marker))
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
 
-    assert lines(marker) == ["exit"] * (settings.retry_count + 1)
+    assert lines(marker) == ["exit"] * settings.max_attempts
     error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "exited with code 3" in error
 
@@ -146,7 +146,7 @@ async def test_db_error_in_handler_ends_in_dead_letter(bus, db, prefix, settings
         await bus.send(queue, "msg", payload="y")  # the queue is not blocked
         assert await wait_until(lambda: count(db, "dead_letter", queue, expected=2), timeout=10)
 
-    attempts = settings.retry_count + 1
+    attempts = settings.max_attempts
     assert handlers.CALLS[queue] == ["x"] * attempts + ["y"] * attempts
     error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1 LIMIT 1", queue)
     assert "DivisionByZeroError" in error
@@ -163,7 +163,7 @@ async def test_failed_attempt_writes_never_commit(bus, db, prefix, settings):
         await bus.send(queue, "msg", payload="x")
         assert await wait_until(lambda: count(db, "dead_letter", queue))
 
-    assert len(handlers.CALLS[queue]) == settings.retry_count + 1
+    assert len(handlers.CALLS[queue]) == settings.max_attempts
     assert await count(db, "public.pgbus_test_side_effect", queue) == 0
     assert await count(db, "message", queue) == 0
 
@@ -191,7 +191,7 @@ async def test_swallowed_db_error_is_a_failed_attempt(bus, db, prefix, settings)
         await bus.send(queue, "msg", payload="x")
         assert await wait_until(lambda: count(db, "dead_letter", queue))
 
-    assert len(handlers.CALLS[queue]) == settings.retry_count + 1
+    assert len(handlers.CALLS[queue]) == settings.max_attempts
     assert await count(db, "message", queue) == 0
 
 
@@ -253,7 +253,7 @@ async def test_message_sent_while_worker_sees_empty_queue_is_not_lost(bus, db, p
     queue = prefix + "wakeup"
     await register(bus, registration(queue, "ok_handler"))
     # A poll timeout far beyond the test's patience, so only the wake-up path can deliver the second message.
-    slow_poll = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+    slow_poll = HostSettings(max_attempts=1, timeout_in_minutes=10, max_workers_per_queue=1)
 
     async with running_host(bus, db, [queue], slow_poll) as host:
         original_pull = host._pull_and_lock
@@ -284,7 +284,7 @@ async def test_workers_grow_with_the_backlog_up_to_the_limit(bus, db, prefix):
     await register(bus, registration(queue, "concurrency_handler"))
     for _ in range(6):
         await bus.send(queue, "msg", payload="1")
-    three_workers = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=1,
+    three_workers = HostSettings(max_attempts=1, timeout_in_minutes=1,
                                       max_workers_per_queue=3)
 
     async with running_host(bus, db, [queue], three_workers) as host:
@@ -306,7 +306,7 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
     """P1-2: a NOTIFY arriving after the worker's final wake check, while it still holds its permit, is not lost."""
     queue = prefix + "lateexit"
     await register(bus, registration(queue, "ok_handler"))
-    slow_poll = HostSettings(retry_count=0, retry_wait_time=0.01, timeout_in_minutes=10, max_workers_per_queue=1)
+    slow_poll = HostSettings(max_attempts=1, timeout_in_minutes=10, max_workers_per_queue=1)
     original_connection = bus.connection
     raced = False
 
