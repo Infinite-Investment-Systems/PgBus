@@ -13,7 +13,7 @@ async def test_send_inserts_a_message(bus, db, prefix):
 
     row = await db.fetchrow("SELECT * FROM pgbus.message WHERE queue_name = $1", queue)
     assert (row["payload"], row["priority"], row["correlation_key"]) == ("hello", 5, "corr-1")
-    assert row["dequeued_at"] is None
+    assert (row["attempts"], row["locked_until"]) == (0, None)
 
 
 async def test_publish_fans_out_to_every_queue_on_the_topic(bus, db, prefix):
@@ -37,7 +37,7 @@ async def test_defer_schedules_in_the_future(bus, db, prefix):
     assert await bus.defer(Message(queue_name=queue, message_type="msg", payload="later"), minutes_in_future=5)
 
     delay = await db.fetchval(
-        "SELECT scheduled_at - LOCALTIMESTAMP FROM pgbus.message WHERE queue_name = $1", queue)
+        "SELECT scheduled_at - now() FROM pgbus.message WHERE queue_name = $1", queue)
     assert datetime.timedelta(minutes=4) < delay <= datetime.timedelta(minutes=5)
 
 

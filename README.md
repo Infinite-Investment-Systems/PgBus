@@ -25,15 +25,11 @@ python -m pip install .
 The distribution and the import path are both `pgbus`.
 
 ## Database setup
-Run the included SQL once on your database. From a source checkout:
+Create the schema once:
 ```bash
-psql "$POSTGRES_URL" -f pgbus/schema/setup.sql
+python -m pgbus.schema ensure "$POSTGRES_URL"
 ```
-The script is also installed with the package; print its location with:
-```bash
-python -c "import importlib.resources as r; print(r.files('pgbus.schema') / 'setup.sql')"
-```
-This creates the `pgbus` schema and tables (`registration`, `message`, `dead_letter`, `message_log`).
+or call `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema and its tables (`registration`, `message`, `dead_letter`, `message_log`, `schema_version`). A database set up by PgBus 0.x needs `python -m pgbus.schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](docs/MIGRATION.md).
 
 ## Core concepts
 - **Registration**: handlers are registered in code on the host (`host.register(...)` or `@registry.handler(...)`); `pgbus.registration` stores only the routing metadata (queue, message type, topic, flags, retry policy), which the host writes when it starts and producers validate against.
@@ -148,13 +144,13 @@ Settings can also come from environment variables with the `PGBUS_` prefix, for 
 ## Operational notes
 - The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.
 - On start the host begins listening before it drains the existing backlog, and after the listener reconnects it polls every queue once, so messages sent in those windows do not wait for the poll interval.
-- Dead letters are stored in `pgbus.dead_letter`; `Host.move_from_dead_letter(queue_name, message_type)` requeues them (passing `None` for both moves every dead letter). Requeued messages are picked up on the next poll, within `timeout_in_minutes`.
-- The included `setup.sql` must be applied before running producers/consumers.
+- Dead letters are stored in `pgbus.dead_letter` under their original key; `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, or `all=True`) moves them back and notifies the queues.
+- The schema must exist before running producers and hosts; both check its version and raise `SchemaVersionMismatch` when it is wrong.
 
 ## Developing locally
 - Install the package in editable mode with dev extras: `python -m pip install -e .[dev]`.
-- Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
-- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite applies `setup.sql`, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Besides the `pgbus` schema, the suite creates a test-only table `public.pgbus_test_side_effect`, which test handlers write to through the shared connection.
+- Run a local Postgres, set `POSTGRES_URL`, and run `python -m examples.consumer` and `python -m examples.producer`.
+- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite creates or migrates the schema, creates and drops scratch databases for the schema tests, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Besides the `pgbus` schema, the suite creates a test-only table `public.pgbus_test_side_effect`, which test handlers write to through the shared connection.
 
 ## License
 MIT. See `LICENSE`.

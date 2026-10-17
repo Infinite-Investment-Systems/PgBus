@@ -20,7 +20,7 @@ async def test_in_process_handler_timeout_is_retried_then_dead_lettered(bus, db,
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=10)
 
     assert handlers.CALLS[queue] == ["start", "start"]  # two attempts, neither finished
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "HandlerTimeout" in error and "did not finish within 0.5 s" in error
     assert await count(db, "public.pgbus_test_side_effect", queue) == 0
 
@@ -51,7 +51,7 @@ async def test_sub_process_handler_timeout_kills_the_child(bus, db, prefix, tmp_
         await bus.send(queue, "msg", payload=str(marker))
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=60)
 
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "HandlerTimeout" in error
     ticks = len(marker.read_text().splitlines())
     assert ticks > 0

@@ -3,18 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import logging
-from typing import AsyncIterator
+import uuid
+from typing import AsyncIterator, Iterable
 
 import asyncpg
 import uuid6
 
-from pgbus.exceptions import PoolAcquireTimeout, RegistrationNotFound
+from pgbus import schema
+from pgbus.exceptions import DuplicateMessage, PoolAcquireTimeout, RegistrationNotFound
 from pgbus.models import Message, Registration
 
 _DEFAULT = object()
 
 logger = logging.getLogger(__name__)
+
+
+def payload_hash(payload: str) -> bytes:
+    """sha256 of the UTF-8 payload: what duplicate prevention compares."""
+    return hashlib.sha256(payload.encode('utf-8')).digest()
 
 
 class Bus:
@@ -35,6 +43,7 @@ class Bus:
         self.pool = pg_pool
         self.acquire_timeout = acquire_timeout
         self.registration_map: dict[str, Registration] = dict()
+        self._schema_checked = False
 
     @classmethod
     async def from_connection_string(cls,
@@ -42,7 +51,8 @@ class Bus:
                                      pool_name: str = 'PgBus-Pool',
                                      min_pool_size: int = 1,
                                      max_pool_size: int = 10,
-                                     acquire_timeout: float | None = 30) -> Bus:
+                                     acquire_timeout: float | None = 30,
+                                     check_schema: bool = True) -> Bus:
         """Create a Bus with its own pool.
 
         Args:
@@ -51,13 +61,22 @@ class Bus:
             min_pool_size: Minimum number of connections in the pool.
             max_pool_size: Maximum number of connections in the pool.
             acquire_timeout: Seconds to wait for a free pool connection; None waits forever.
+            check_schema: Raise SchemaVersionMismatch right away when the database schema is not the version
+                          this release needs (otherwise the first registration lookup checks it).
         """
         pool = await asyncpg.create_pool(connection_string,
                                          statement_cache_size=0,
                                          server_settings={'application_name': pool_name},
                                          min_size=min_pool_size,
                                          max_size=max_pool_size)
-        return cls(pg_pool=pool, acquire_timeout=acquire_timeout)
+        bus = cls(pg_pool=pool, acquire_timeout=acquire_timeout)
+        if check_schema:
+            try:
+                await bus.check_schema()
+            except BaseException:
+                await pool.close()
+                raise
+        return bus
 
     async def close(self) -> None:
         """Close the pool."""
@@ -68,6 +87,12 @@ class Bus:
 
     async def __aexit__(self, exc_type, exc, tb) -> None:
         await self.close()
+
+    async def check_schema(self, conn: asyncpg.connection.Connection | None = None) -> None:
+        """Raise SchemaVersionMismatch unless the database schema is the version this release needs."""
+        async with self._use(conn) as conn:
+            await schema.check(conn)
+        self._schema_checked = True
 
     async def acquire(self, timeout: float | None = _DEFAULT) -> asyncpg.connection.Connection:
         """Acquire a pool connection, raising PoolAcquireTimeout instead of waiting forever."""
@@ -104,38 +129,46 @@ class Bus:
                       payload: str,
                       priority: int = 0,
                       correlation_key: str | None = None,
-                      conn: asyncpg.connection.Connection | None = None) -> None:
+                      conn: asyncpg.connection.Connection | None = None) -> int:
         """Publish an event: send a copy to every queue registered for `topic_name` (fan-out).
 
-        Without subscribers nothing is sent.
+        Returns the number of queues that received a copy (a subscriber that prevents duplicates and already
+        has the payload queued does not count). Without subscribers nothing is sent.
         """
         async with self._use(conn) as conn:
             rows = await conn.fetch(
                 "SELECT queue_name, message_type FROM pgbus.registration WHERE topic_name=$1", topic_name)
             if not rows:
                 logger.debug('There are no registered queues for topic %s', topic_name)
-                return
+                return 0
+            sent = 0
             async with conn.transaction():
                 for row in rows:
-                    await self.send(queue_name=row['queue_name'], message_type=row['message_type'],
-                                    payload=payload, priority=priority, correlation_key=correlation_key, conn=conn)
+                    sent += await self.send(queue_name=row['queue_name'], message_type=row['message_type'],
+                                            payload=payload, priority=priority, correlation_key=correlation_key,
+                                            conn=conn)
+            return sent
 
     async def _insert_message(self,
                               message: Message,
+                              registration: Registration,
                               conn: asyncpg.connection.Connection,
-                              minutes_in_future: int = 0):
-        if len(message.queue_name) > 60:
-            raise ValueError(f'queue_name {message.queue_name} is longer than 60 characters!')
-        if len(message.message_type) > 128:
-            raise ValueError(f'message_type {message.message_type} is longer than 128 characters!')
-
-        await conn.execute(
-            """INSERT INTO pgbus.message(key, queue_name, payload, message_type, priority, correlation_key,
-                                         scheduled_at)
-               VALUES($1, $2, $3, $4, $5, $6, STATEMENT_TIMESTAMP() + ($7 * interval '1 minute'))""",
-            message.key, message.queue_name, message.payload, message.message_type, message.priority,
-            message.correlation_key, minutes_in_future)
+                              minutes_in_future: int = 0) -> bool:
+        """Insert one message; False when duplicate prevention dropped it."""
+        key = await conn.fetchval(
+            """INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash, deduplicate,
+                                         priority, correlation_key, scheduled_at)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP() + ($9 * interval '1 minute'))
+               ON CONFLICT (queue_name, message_type, payload_hash) WHERE deduplicate DO NOTHING
+               RETURNING key""",
+            message.key, message.queue_name, message.message_type, message.payload, payload_hash(message.payload),
+            registration.prevent_duplication, message.priority, message.correlation_key, minutes_in_future)
+        if key is None:
+            logger.debug('An identical message is already queued for %s@%s', message.message_type,
+                         message.queue_name)
+            return False
         logger.debug('Message %s has been pushed to %s@%s', message.key, message.message_type, message.queue_name)
+        return True
 
     async def _get_registration(self, queue_name: str, message_type: str,
                                 conn: asyncpg.connection.Connection | None = None) -> Registration:
@@ -149,50 +182,98 @@ class Bus:
 
     async def send(self, queue_name: str, message_type: str, payload: str, priority: int = 0,
                    correlation_key: str | None = None,
-                   conn: asyncpg.connection.Connection | None = None) -> bool:
+                   conn: asyncpg.connection.Connection | None = None,
+                   raise_on_duplicate: bool = False) -> bool:
         """Send a command to one queue.
 
-        Returns False when the registration prevents duplicates and an identical payload is already queued.
+        When the registration prevents duplicates and a message with the same payload is already queued for
+        the same queue and type (waiting, scheduled or being handled), nothing is inserted and send returns
+        False, or raises DuplicateMessage with raise_on_duplicate=True. The check is atomic (a unique index).
         """
         async with self._use(conn) as conn:
             # The registration lookup runs on the same connection, so a send never holds two pool connections.
             reg = await self._get_registration(queue_name, message_type, conn)
             if not reg.is_active:
                 logger.warning('%s@%s is not active; the message waits until it is', message_type, queue_name)
-
-            if reg.prevent_duplication and await self._find_duplicates(
-                    queue_name=queue_name, payload=payload, message_type=message_type, conn=conn,
-                    for_deferral=False):
-                logger.debug('An identical message is already queued for %s@%s', message_type, queue_name)
-                return False
-
-            message = Message(key=str(uuid6.uuid7()), queue_name=queue_name, message_type=message_type,
+            message = Message(key=uuid6.uuid7(), queue_name=queue_name, message_type=message_type,
                               payload=payload, priority=priority, correlation_key=correlation_key)
             async with conn.transaction():
-                await conn.execute("SELECT pg_notify($1, $2)", queue_name, message.key)
-                await self._insert_message(message=message, conn=conn, minutes_in_future=0)
-            return True
+                inserted = await self._insert_message(message, reg, conn)
+                if inserted:
+                    await conn.execute("SELECT pg_notify($1, '')", queue_name)
+        if not inserted and raise_on_duplicate:
+            raise DuplicateMessage(queue_name, message_type)
+        return inserted
 
     async def defer(self,
                     message: Message,
                     minutes_in_future: int,
                     conn: asyncpg.connection.Connection | None = None) -> bool:
-        """Enqueue a copy of `message` (new key) to become due `minutes_in_future` minutes from now."""
+        """Enqueue a copy of `message` (new key) to become due `minutes_in_future` minutes from now.
+
+        Returns False when duplicate prevention dropped it (see send()).
+        """
+        async with self._use(conn) as conn:
+            reg = await self._get_registration(message.queue_name, message.message_type, conn)
+            message_copy = message.model_copy(update={'key': uuid6.uuid7()})
+            inserted = await self._insert_message(message_copy, reg, conn, minutes_in_future=minutes_in_future)
+        if inserted:
+            logger.debug("Message %s@%s has been deferred by %s minutes",
+                         message.message_type, message.queue_name, minutes_in_future)
+        return inserted
+
+    async def requeue_dead_letters(self,
+                                   *,
+                                   keys: Iterable[uuid.UUID | str] | None = None,
+                                   queue_name: str | None = None,
+                                   message_type: str | None = None,
+                                   limit: int | None = None,
+                                   all: bool = False,
+                                   conn: asyncpg.connection.Connection | None = None) -> int:
+        """Move dead letters back into their queues, keeping their keys; returns how many moved.
+
+        Select them by `keys`, or by `queue_name` (and optionally `message_type`); moving every dead letter
+        requires all=True. `limit` caps the number moved (oldest first). A dead letter whose payload is already
+        queued under duplicate prevention stays where it is. Requeued messages are due immediately, start
+        again at zero attempts, and each affected queue is notified.
+        """
+        key_list = [uuid.UUID(str(k)) for k in keys] if keys is not None else None
+        if key_list is None and queue_name is None and not all:
+            raise ValueError('Pass keys=, queue_name= or all=True to choose the dead letters to requeue')
         async with self._use(conn) as conn:
             async with conn.transaction():
-                reg = await self._get_registration(message.queue_name, message.message_type, conn)
-                if reg.prevent_duplication and await self._find_duplicates(
-                        queue_name=message.queue_name, payload=message.payload, message_type=message.message_type,
-                        conn=conn, for_deferral=True):
-                    logger.debug("Message %s@%s has already been deferred", message.message_type, message.queue_name)
-                    return False
-
-                message_copy = message.model_copy(deep=True)
-                message_copy.key = str(uuid6.uuid7())
-                await self._insert_message(message=message_copy, conn=conn, minutes_in_future=minutes_in_future)
-                logger.debug("Message %s@%s has been deferred by %s minutes",
-                             message.message_type, message_copy.queue_name, minutes_in_future)
-        return True
+                rows = await conn.fetch(
+                    """WITH chosen AS (
+                           SELECT d.*
+                           FROM pgbus.dead_letter d
+                           WHERE ($1::uuid[] IS NULL OR d.key = ANY($1::uuid[]))
+                             AND ($2::text IS NULL OR d.queue_name = $2)
+                             AND ($3::text IS NULL OR d.message_type = $3)
+                           ORDER BY d.captured_at, d.key
+                           LIMIT $4
+                           FOR UPDATE OF d SKIP LOCKED),
+                       moved AS (
+                           INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash,
+                                                     deduplicate, priority, correlation_key, enqueued_at,
+                                                     scheduled_at)
+                           SELECT c.key, c.queue_name, c.message_type, c.payload,
+                                  sha256(convert_to(c.payload, 'UTF8')), COALESCE(r.prevent_duplication, FALSE),
+                                  c.priority, c.correlation_key, COALESCE(c.enqueued_at, STATEMENT_TIMESTAMP()),
+                                  STATEMENT_TIMESTAMP()
+                           FROM chosen c
+                           LEFT JOIN pgbus.registration r
+                                  ON r.queue_name = c.queue_name AND r.message_type = c.message_type
+                           ON CONFLICT DO NOTHING
+                           RETURNING key, queue_name)
+                       DELETE FROM pgbus.dead_letter d
+                       USING moved
+                       WHERE d.key = moved.key
+                       RETURNING moved.queue_name""",
+                    key_list, queue_name, message_type, limit)
+                for queue in sorted({r['queue_name'] for r in rows}):
+                    await conn.execute("SELECT pg_notify($1, '')", queue)
+        logger.debug('Requeued %d dead letter(s)', len(rows))
+        return len(rows)
 
     @staticmethod
     def get_registration_map_key(queue_name, message_type):
@@ -201,22 +282,10 @@ class Bus:
     async def build_registration_map(self, conn: asyncpg.connection.Connection | None = None):
         """Reload the registration cache, on `conn` when given, otherwise on a pool connection."""
         async with self._use(conn) as conn:
+            if not self._schema_checked:
+                await self.check_schema(conn)
             rows = await conn.fetch("SELECT * FROM pgbus.registration")
         for row in rows:
             reg = Registration(**row)
             self.registration_map[self.get_registration_map_key(reg.queue_name, reg.message_type)] = reg
         logger.debug('Loaded %d registrations', len(rows))
-
-    @staticmethod
-    async def _find_duplicates(queue_name: str,
-                               payload: str,
-                               message_type: str,
-                               conn: asyncpg.connection.Connection,
-                               for_deferral: bool) -> bool:
-        defer_time_check = ' AND scheduled_at > STATEMENT_TIMESTAMP()' if for_deferral else ''
-        row = await conn.fetchrow(
-            f"""SELECT 1 FROM pgbus.message
-                WHERE queue_name = $1 AND payload = $2 AND message_type = $3 {defer_time_check}
-                LIMIT 1""",
-            queue_name, payload, message_type)
-        return row is not None

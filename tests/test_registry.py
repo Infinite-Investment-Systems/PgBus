@@ -76,7 +76,7 @@ async def test_message_type_without_a_handler_is_dead_lettered(bus, db, prefix, 
         assert await wait_until(lambda: count(db, "dead_letter", queue))
         assert await wait_until(lambda: count(db, "message_log", queue))
 
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "NoRetry" in error and "no handler for orphan@" in error
     assert handlers.CALLS[queue] == ["fine"]
 

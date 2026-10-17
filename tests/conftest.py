@@ -30,14 +30,14 @@ def pytest_collection_modifyitems(config, items):
 
 @pytest.fixture(scope="session", autouse=True)
 def database_schema():
-    """Create the pgbus schema once; ensure() is idempotent."""
+    """Bring the test database to the current schema once."""
     if not POSTGRES_URL:
         return
 
     async def _apply():
         conn = await asyncpg.connect(POSTGRES_URL)
         try:
-            await schema.ensure(conn)
+            await schema.migrate(conn)  # creates the schema, or converts a version 1 test database
             await conn.execute(SIDE_EFFECT_SQL)
         finally:
             await conn.close()

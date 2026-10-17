@@ -46,7 +46,7 @@ async def test_failing_handler_is_retried_then_dead_lettered(bus, db, prefix, se
         assert await wait_until(lambda: count(db, "dead_letter", queue))
 
     assert len(handlers.CALLS[queue]) == settings.retry_count + 1
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "failing_handler always fails" in error
     assert await count(db, "message", queue) == 0
     assert await db.fetchval("SELECT error FROM pgbus.message_log WHERE queue_name = $1", queue) == error
@@ -100,7 +100,7 @@ async def test_subprocess_exception_reaches_the_dead_letter(bus, db, prefix, set
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
 
     assert lines(marker) == ["raise"] * (settings.retry_count + 1)
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "boom from the sub-process" in error
     assert "exited with code" not in error  # the child's own exception, not the exit-code wrapper
 
@@ -116,7 +116,7 @@ async def test_subprocess_that_exits_without_raising_is_not_a_success(bus, db, p
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
 
     assert lines(marker) == ["exit"] * (settings.retry_count + 1)
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "exited with code 3" in error
 
 
@@ -131,7 +131,7 @@ async def test_subprocess_no_retry_exception_is_not_retried(bus, db, prefix, set
         assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=90)
 
     assert lines(marker) == ["no-retry"]
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
     assert "NoRetry" in error and "do not retry this one" in error
 
 
@@ -148,7 +148,7 @@ async def test_db_error_in_handler_ends_in_dead_letter(bus, db, prefix, settings
 
     attempts = settings.retry_count + 1
     assert handlers.CALLS[queue] == ["x"] * attempts + ["y"] * attempts
-    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1 LIMIT 1", queue)
+    error = await db.fetchval("SELECT last_error FROM pgbus.dead_letter WHERE queue_name = $1 LIMIT 1", queue)
     assert "DivisionByZeroError" in error
     assert await count(db, "message", queue) == 0
     assert await count(db, "message_log", queue) == 2

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import uuid
 
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,15 +10,20 @@ from typing_extensions import Annotated
 
 
 class Message(BaseModel):
-    """A message as handlers receive it, and the input of Bus.defer()."""
-    key: Annotated[str | None, StringConstraints(max_length=60, strip_whitespace=True)] = None
+    """A message as handlers receive it, and the input of Bus.defer().
+
+    `attempts` is the number of this attempt (1 for the first) when a handler receives the message.
+    """
+    key: uuid.UUID | None = None
     queue_name: Annotated[str | None, StringConstraints(max_length=60, strip_whitespace=True)] = None
     message_type: Annotated[str | None, StringConstraints(max_length=128, strip_whitespace=True)] = None
     payload: str
     priority: int = Field(default=0)
     correlation_key: str | None = None
+    enqueued_at: datetime.datetime | None = None
     scheduled_at: datetime.datetime | None = None
     dequeued_at: datetime.datetime | None = None
+    attempts: int = 0
 
 
 class Registration(BaseModel):

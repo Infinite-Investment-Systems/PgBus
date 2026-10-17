@@ -9,10 +9,8 @@ from pgbus.bus import Bus
 from typing import Any
 import logging
 import asyncio
-import datetime
 import contextlib
 import asyncpg
-import uuid6
 import signal
 import sys
 import traceback
@@ -172,100 +170,68 @@ class Host:
     async def _add_to_message_log(self,
                                   message: Message,
                                   conn: asyncpg.connection.Connection,
-                                  error_message: str|None = None):
-
+                                  error_message: str | None = None):
         entry = self.registry.get(message.queue_name, message.message_type)
         if entry is None or not entry.registration.keep_log:
             return
         await conn.execute(
-            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, 
-                                            priority, correlation_key, scheduled_at, dequeued_at, processed_at, error) 
-                VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
-            message.key, message.queue_name, message.message_type,
-            message.payload, message.priority, message.correlation_key, message.scheduled_at,
-            message.dequeued_at, error_message)
+            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, priority, correlation_key,
+                                             error, attempts, enqueued_at, scheduled_at, dequeued_at, processed_at)
+               VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, STATEMENT_TIMESTAMP())""",
+            message.key, message.queue_name, message.message_type, message.payload, message.priority,
+            message.correlation_key, error_message, message.attempts, message.enqueued_at, message.scheduled_at,
+            message.dequeued_at)
 
     async def _delete_message(self,
                               message: Message,
                               conn: asyncpg.connection.Connection):
-        await conn.execute(
-            """DELETE FROM pgbus.message WHERE key=$1""",
-            message.key)
-        self._logger.debug(f'Message with key of {message.key} has been deleted.')
+        await conn.execute("DELETE FROM pgbus.message WHERE key=$1", message.key)
+        self._logger.debug('Message %s has been deleted', message.key)
 
     async def _move_to_dead_letter(self,
                                    message: Message,
                                    error_message: str,
                                    conn: asyncpg.connection.Connection):
+        """Copy the message, with its own key, to pgbus.dead_letter, log it and delete it from the queue."""
         await conn.execute(
-            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, 
-                                        priority, correlation_key, error, scheduled_at, captured_at, dequeued_at) 
-                VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
-            str(uuid6.uuid7()), message.queue_name, message.message_type,
-            message.payload, message.priority, message.correlation_key,
-            error_message, message.scheduled_at, message.dequeued_at)
+            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, priority, correlation_key,
+                                             enqueued_at, scheduled_at, dequeued_at, attempts, last_error,
+                                             first_failed_at)
+               SELECT key, queue_name, message_type, payload, priority, correlation_key, enqueued_at,
+                      scheduled_at, $2, $3, $4, COALESCE(first_failed_at, STATEMENT_TIMESTAMP())
+               FROM pgbus.message
+               WHERE key = $1
+               ON CONFLICT (key) DO UPDATE
+               SET attempts = EXCLUDED.attempts, last_error = EXCLUDED.last_error,
+                   dequeued_at = EXCLUDED.dequeued_at, captured_at = STATEMENT_TIMESTAMP()""",
+            message.key, message.dequeued_at, message.attempts, error_message)
         self._logger.warning(
-            'Message %s (%s@%s) has been moved to the dead-letter queue',
-            message.key, message.message_type, message.queue_name)
+            'Message %s (%s@%s) has been moved to the dead-letter queue after %d attempt(s)',
+            message.key, message.message_type, message.queue_name, message.attempts)
         await self._add_to_message_log(message, conn, error_message)
         await self._delete_message(message, conn)
-
-    async def move_from_dead_letter(self,
-                                    queue_name: str | None,
-                                    message_type: str | None):
-
-        async with self._pool_connection() as conn:
-            async with conn.transaction():
-                await conn.execute(
-                    """INSERT INTO pgbus.message(
-                    key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
-                    SELECT key, queue_name, message_type, payload, priority, correlation_key, scheduled_at
-                    FROM pgbus.dead_letter
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
-                    queue_name, message_type)
-
-                await conn.execute(
-                    """DELETE FROM pgbus.dead_letter 
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
-                    queue_name, message_type)
 
     async def _pull_and_lock(self,
                              queue_name: str,
                              conn: asyncpg.connection.Connection) -> Message | None:
-
-        self.status = f'Last pull at: {datetime.datetime.now(datetime.timezone.utc)}'
-
-        stmt = """WITH msg AS (
-                SELECT 
-                     m.key
-                    ,m.queue_name
-                    ,m.message_type
-                    ,m.payload
-                    ,m.priority
-                    ,m.correlation_key 
-                    ,m.scheduled_at 
-                FROM pgbus.message m
-                INNER JOIN pgbus.registration r
-                ON r.queue_name=m.queue_name AND 
-                    r.message_type=m.message_type  
-                WHERE
-                m.queue_name = $1 
-                AND r.is_active = TRUE
-                AND m.scheduled_at <= STATEMENT_TIMESTAMP()
-                ORDER BY m.priority DESC, m.key 
-                FOR UPDATE OF m SKIP LOCKED 
-                LIMIT 1)
-            UPDATE pgbus.message
-            SET dequeued_at = STATEMENT_TIMESTAMP() 
-            FROM msg
-            WHERE pgbus.message.key = msg.key
-            RETURNING msg.*,STATEMENT_TIMESTAMP()::TIMESTAMP WITHOUT TIME ZONE AS dequeued_at"""
-
-        row = await conn.fetchrow(stmt, queue_name)
+        # No UPDATE: the row lock alone claims the message, and the dequeue time is the statement time.
+        row = await conn.fetchrow(
+            """SELECT m.key, m.queue_name, m.message_type, m.payload, m.priority, m.correlation_key,
+                      m.enqueued_at, m.scheduled_at, m.attempts, STATEMENT_TIMESTAMP() AS dequeued_at
+               FROM pgbus.message m
+               INNER JOIN pgbus.registration r
+                       ON r.queue_name = m.queue_name AND r.message_type = m.message_type
+               WHERE m.queue_name = $1
+                 AND r.is_active
+                 AND m.scheduled_at <= STATEMENT_TIMESTAMP()
+               ORDER BY m.priority DESC, m.key
+               FOR UPDATE OF m SKIP LOCKED
+               LIMIT 1""",
+            queue_name)
         if not row:
-            self._logger.debug(f'No messages were found in {queue_name}')
+            self._logger.debug('No messages were found in %s', queue_name)
             return None
-        self._logger.debug(f'Pulled the following message: {row}')
+        self._logger.debug('Pulled message %s from %s', row['key'], queue_name)
         return Message.model_construct(**row)
 
     async def sync_registrations(self) -> None:
@@ -335,6 +301,8 @@ class Host:
             raise ValueError('timeout_in_minutes should be at least one minute!')
 
         self.registry.validate()
+        async with self._pool_connection() as conn:
+            await self._bus.check_schema(conn)
         await self.sync_registrations()
         queue_list = await self._select_queues(self.registry.queues() if queue_list is None else list(queue_list))
 
@@ -509,6 +477,7 @@ class Host:
         attempt = 0
         while True:
             attempt += 1
+            message.attempts = attempt
             try:
                 async with self._attempt_savepoint(conn):
                     await self._process_message_with_timeout(message.model_copy(deep=True), conn)
