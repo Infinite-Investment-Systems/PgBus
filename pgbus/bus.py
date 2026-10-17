@@ -358,8 +358,8 @@ class Bus:
             logger.debug('An identical message is already queued for %s@%s', message.message_type,
                          message.queue_name)
             return False
-        if at is None and delay_seconds <= 0 or at is not None and at <= datetime.datetime.now(datetime.timezone.utc):
-            self._touch(conn, message.queue_name)  # due now: wake the hosts once this commits
+        # Wake the hosts once this commits; for a message due later, they arm a timer for when it is due.
+        self._touch(conn, message.queue_name)
         logger.debug('Message %s has been pushed to %s@%s', message.key, message.message_type, message.queue_name)
         return True
 
@@ -490,9 +490,10 @@ class Bus:
                     conn: asyncpg.connection.Connection | None = None) -> bool:
         """Enqueue a copy of `message` (new key) that becomes due `delay` from now (a timedelta or seconds).
 
-        Only message.queue_name, message_type, payload, priority and correlation_key are used. Hosts pick a
-        deferred message up on their adaptive poll, at most HostSettings.poll_interval_seconds after it is
-        due. Returns False when duplicate prevention dropped it (see send()).
+        Only message.queue_name, message_type, payload, priority and correlation_key are used. The queue is
+        notified as for send(), and a host that hears it arms a timer for when the message is due; a host that
+        misses the notification finds it on its adaptive poll, at most HostSettings.poll_interval_seconds
+        after it is due. Returns False when duplicate prevention dropped it (see send()).
         """
         seconds = delay.total_seconds() if isinstance(delay, datetime.timedelta) else float(delay)
         if seconds < 0:

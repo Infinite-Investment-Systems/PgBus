@@ -478,7 +478,8 @@ class Host:
         await self._start_worker_if_available(queue_name)
 
     def _wake_later(self, queue_name: str, delay: float) -> None:
-        """Wake the queue in `delay` seconds, when a rescheduled retry becomes due (earliest timer wins)."""
+        """Wake the queue in `delay` seconds, when a rescheduled retry or a deferred message becomes due
+        (earliest timer wins)."""
         if self._termination_requested:
             return
         loop = asyncio.get_running_loop()
@@ -812,6 +813,7 @@ class Host:
             queue_name, self._paused_types(queue_name))
         if not row:
             self._logger.debug('No messages were found in %s', queue_name)
+            await self._wake_when_next_due(queue_name, conn)
             return None
         self._logger.debug('Pulled message %s from %s', row['key'], queue_name)
         data = dict(row)
@@ -820,6 +822,19 @@ class Host:
             # Only an expired claim leaves locked_until set: settling, rescheduling and releasing clear it.
             self._m('lease_expired', queue_name)
         return Message.model_construct(**data)
+
+    async def _wake_when_next_due(self, queue_name: str, conn: asyncpg.connection.Connection) -> None:
+        """After an empty pull: arm the queue's timer for its earliest message scheduled in the future, so a
+        deferred message is pulled when it is due rather than at the next adaptive poll."""
+        delay = await conn.fetchval(
+            """SELECT EXTRACT(EPOCH FROM min(m.scheduled_at) - STATEMENT_TIMESTAMP())::float8
+               FROM pgbus.message m
+               WHERE m.queue_name = $1
+                 AND m.scheduled_at > STATEMENT_TIMESTAMP()
+                 AND m.message_type <> ALL($2::text[])""",
+            queue_name, self._paused_types(queue_name))
+        if delay is not None:
+            self._wake_later(queue_name, delay)
 
     async def _add_to_message_log(self,
                                   message: Message,
