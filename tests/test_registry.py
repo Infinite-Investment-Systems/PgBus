@@ -120,6 +120,7 @@ async def test_queue_without_handlers_is_skipped(bus, db, prefix, settings, capl
     assert any(f"no handler for queue {other}" in r.getMessage() for r in caplog.records)
 
 
+@pytest.mark.no_database
 def test_register_validates_its_arguments():
     registry = Registry()
 

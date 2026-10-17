@@ -2,6 +2,8 @@
 
 import logging
 
+import pytest
+
 import pgbus.logging as log_context
 from pgbus.host import error_summary
 from tests import handlers
@@ -115,6 +117,7 @@ async def test_info_is_quiet_and_payloads_are_never_logged(bus, db, prefix, sett
     assert lifecycle and all(r.levelno == logging.INFO for r in lifecycle)  # start, stop
 
 
+@pytest.mark.no_database
 def test_filter_defaults_and_keeps_extra():
     logger = logging.getLogger("tests.logging.filter")
     collect = Collect()
@@ -141,6 +144,7 @@ def test_filter_defaults_and_keeps_extra():
     assert log_context.current() is None
 
 
+@pytest.mark.no_database
 def test_error_summary():
     traceback_text = (
         "Traceback (most recent call last):\n  File \"x.py\", line 1, in f\n    raise ValueError('a')\nValueError: a\n"

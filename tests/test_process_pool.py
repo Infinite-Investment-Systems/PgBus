@@ -93,6 +93,7 @@ async def test_timed_out_worker_is_killed_and_replaced(bus, db, prefix, tmp_path
     assert "HandlerTimeout" in error
 
 
+@pytest.mark.no_database
 async def test_pool_reports_results_and_failures_directly(tmp_path):
     """The pool on its own: success, a raised exception, NoRetry and a dying worker."""
     pool = ProcessPool(1, max_tasks_per_child=10)

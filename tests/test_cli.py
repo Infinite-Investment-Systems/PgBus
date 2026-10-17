@@ -165,11 +165,13 @@ async def test_purge_log_deletes_old_rows_in_batches(db, prefix):
     assert (await run("purge-log", POSTGRES_URL, "--older-than", "1", "--batch", "0"))[0] == 2
 
 
+@pytest.mark.no_database
 async def test_missing_dsn_is_a_usage_error(monkeypatch):
     monkeypatch.delenv("POSTGRES_URL", raising=False)
     assert (await run("queues"))[0] == 2
 
 
+@pytest.mark.no_database
 def test_python_dash_m_pgbus_runs_the_cli():
     result = subprocess.run([sys.executable, "-m", "pgbus", "--help"], capture_output=True, text=True, timeout=60)
     assert result.returncode == 0 and "dead-letters" in result.stdout and "purge-log" in result.stdout

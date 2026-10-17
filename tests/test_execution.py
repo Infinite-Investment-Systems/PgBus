@@ -3,6 +3,8 @@
 import asyncio
 import time
 
+import pytest
+
 from pgbus import HostSettings
 from pgbus.registry import RetryPolicy
 from tests import handlers
@@ -156,6 +158,7 @@ async def _attempts(db, queue, expected) -> bool:
     return await db.fetchval("SELECT attempts FROM pgbus.message WHERE queue_name = $1", queue) == expected
 
 
+@pytest.mark.no_database
 async def test_back_off_grows_with_the_factor_up_to_the_cap():
     policy = RetryPolicy(max_attempts=10, backoff_base_seconds=2, backoff_factor=3, max_backoff_seconds=20)
     assert [policy.backoff_seconds(n) for n in (1, 2, 3, 4)] == [2, 6, 18, 20]

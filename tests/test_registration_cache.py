@@ -111,6 +111,7 @@ async def test_sync_keeps_a_paused_registration_paused(bus, db, prefix):
     assert await db.fetchval("SELECT is_active FROM pgbus.registration WHERE queue_name = $1", queue) is False
 
 
+@pytest.mark.no_database
 def test_negative_ttl_is_rejected():
     with pytest.raises(ValueError):
         Bus(None, registration_ttl_seconds=-1)

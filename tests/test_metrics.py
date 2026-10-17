@@ -189,6 +189,7 @@ async def test_a_failing_hook_does_not_stop_processing(bus, db, prefix, settings
         assert await wait_until(lambda: count(db, "message_log", queue))
 
 
+@pytest.mark.no_database
 async def test_process_pool_reports_recycled_workers(tmp_path):
     metrics = InMemoryMetrics()
     pool = ProcessPool(1, max_tasks_per_child=1, metrics=metrics)
@@ -228,6 +229,7 @@ def _drive(metrics: Metrics) -> None:
     metrics.oldest_message_age("q", 1.5)
 
 
+@pytest.mark.no_database
 def test_prometheus_adapter():
     prometheus_client = pytest.importorskip("prometheus_client")
     registry = prometheus_client.CollectorRegistry()
@@ -251,6 +253,7 @@ def test_prometheus_adapter():
     assert value("pgbus_oldest_message_age_seconds", queue="q") == 1.5
 
 
+@pytest.mark.no_database
 def test_opentelemetry_adapter():
     pytest.importorskip("opentelemetry.sdk.metrics")
     from opentelemetry.sdk.metrics import MeterProvider
@@ -276,6 +279,7 @@ def test_opentelemetry_adapter():
     assert points[("pgbus.queue.oldest_age", (("queue", "q"),))] == 1.5
 
 
+@pytest.mark.no_database
 def test_missing_library_gives_a_clear_error(monkeypatch):
     monkeypatch.setitem(sys.modules, "prometheus_client", None)
     with pytest.raises(ImportError, match=r"pgbus\[prometheus\]"):
