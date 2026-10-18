@@ -103,7 +103,7 @@ What to alert on (Prometheus names; OpenTelemetry uses the dotted equivalents):
 | Sub-process workers crash | `rate(pgbus_process_pool_recycled_total{reason=~"crashed\|killed"}[15m])` | above 0 |
 | Consumers are idle while work waits | `pgbus_workers_active == 0` and `pgbus_queue_depth > 0` | for longer than the poll interval |
 
-Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered` and `cancelled` (the host stopped mid-attempt). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how much `notify_mode="debounced"` saves.
+Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered`, `cancelled` (the host stopped mid-attempt) and `stale` (leased mode: the attempt finished after its lease expired and another worker had claimed the message, so its result was discarded; any occurrence is worth investigating, see `lease_seconds`). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how much `notify_mode="debounced"` saves.
 
 ### Logs
 

@@ -693,8 +693,14 @@ class Host:
             raise
         except Exception as ex:
             duration = time.perf_counter() - started
-            dead = await self._record_failure(message, policy, ex, _format_exception(ex), conn)
-            self._handler_finished(message, _failure_outcome(ex, dead), duration)
+            # Reported even if recording the failure raises: the transaction then rolls back and the message is
+            # attempted again, which "failed" describes.
+            outcome = "failed"
+            try:
+                dead = await self._record_failure(message, policy, ex, _format_exception(ex), conn)
+                outcome = _failure_outcome(ex, dead)
+            finally:
+                self._handler_finished(message, outcome, duration)
             return
         self._handler_finished(message, "ok", time.perf_counter() - started)
         await self._add_to_message_log(message, conn)
@@ -742,24 +748,33 @@ class Host:
             failure = (ex, _format_exception(ex))
         duration = time.perf_counter() - started
 
-        dead = False
-        async with conn.transaction():
-            owned = await conn.fetchval(
-                "SELECT TRUE FROM pgbus.message WHERE key = $1 AND attempts = $2 FOR UPDATE", message.key, token
-            )
-            if not owned:
-                self._logger.warning(
-                    "Message %s (%s@%s) was claimed again after its lease expired; this attempt's outcome is discarded",
-                    message.key,
-                    message.message_type,
-                    message.queue_name,
+        # Reported even if settling raises: the claim then stays until its lease expires and the message is
+        # attempted again, which "failed" describes.
+        outcome = "failed"
+        try:
+            async with conn.transaction():
+                owned = await conn.fetchval(
+                    "SELECT TRUE FROM pgbus.message WHERE key = $1 AND attempts = $2 FOR UPDATE", message.key, token
                 )
-            elif failure is None:
-                await self._add_to_message_log(message, conn)
-                await self._delete_message(message, conn)
-            else:
-                dead = await self._record_failure(message, policy, *failure, conn)
-        self._handler_finished(message, "ok" if failure is None else _failure_outcome(failure[0], dead), duration)
+                if not owned:
+                    self._logger.warning(
+                        "Message %s (%s@%s) was claimed again after its lease expired; "
+                        "this attempt's outcome is discarded",
+                        message.key,
+                        message.message_type,
+                        message.queue_name,
+                    )
+                    settled = "stale"
+                elif failure is None:
+                    await self._add_to_message_log(message, conn)
+                    await self._delete_message(message, conn)
+                    settled = "ok"
+                else:
+                    dead = await self._record_failure(message, policy, *failure, conn)
+                    settled = _failure_outcome(failure[0], dead)
+            outcome = settled
+        finally:
+            self._handler_finished(message, outcome, duration)
 
     def _lease_seconds(self, entry: HandlerRegistration) -> float:
         return entry.lease_seconds or self._setting.lease_seconds

@@ -5,7 +5,7 @@ import sys
 
 import pytest
 
-from pgbus import Bus, HostSettings, Message
+from pgbus import Bus, Host, HostSettings, Message
 from pgbus.metrics import InMemoryMetrics, Metrics, OpenTelemetryMetrics, PrometheusMetrics
 from pgbus.process_pool import ProcessPool
 from tests import handlers
@@ -73,6 +73,61 @@ async def test_timed_out_attempts_are_counted(mbus, metrics, db, prefix):
 
     assert metrics.count("handler_finished", queue=queue, outcome="timed_out") == 1
     assert metrics.count("handler_finished", queue=queue, outcome="dead_lettered") == 1
+
+
+async def test_discarded_leased_outcome_is_reported_as_stale(mbus, metrics, db, prefix, settings):
+    """A leased attempt that finds its claim taken over (its lease expired) has its result discarded: "stale"."""
+    queue = prefix + "mstale"
+    await register(mbus, registration(queue, "leased_sleep_handler", execution_mode="leased"))
+
+    async with running_host(mbus, db, [queue], settings):
+        await mbus.send(queue, "msg", payload="1")
+        assert await wait_until(lambda: _started(queue))
+        # Another host claims the message, as it would after this attempt's lease expired.
+        await db.execute(
+            "UPDATE pgbus.message SET attempts = attempts + 1, locked_until = now() + interval '1 hour'"
+            " WHERE queue_name = $1",
+            queue,
+        )
+        assert await wait_until(lambda: _finished(metrics, queue))
+
+    assert metrics.count("handler_finished", queue=queue, outcome="stale") == 1
+    assert metrics.count("handler_finished", queue=queue) == 1
+    assert await count(db, "message", queue) == 1  # still owned by the other claim
+    assert await count(db, "message_log", queue) == 0
+
+
+@pytest.mark.parametrize("execution_mode", ["transactional", "leased"])
+async def test_handler_finished_is_reported_when_failure_bookkeeping_raises(
+    mbus, metrics, db, prefix, settings, execution_mode, monkeypatch
+):
+    """If recording a failed attempt raises, the attempt is still reported, so in-progress gauges balance."""
+    queue = prefix + "mbook" + execution_mode[0]
+    await register(mbus, registration(queue, "failing_handler", execution_mode=execution_mode))
+
+    async def broken_bookkeeping(*args, **kwargs):
+        raise RuntimeError("the database went away while recording the failure")
+
+    monkeypatch.setattr(Host, "_record_failure", broken_bookkeeping)
+
+    async with running_host(mbus, db, [queue], settings):
+        await mbus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: _finished(metrics, queue))
+
+    started = metrics.count("handler_started", queue=queue)
+    assert started >= 1
+    assert metrics.count("handler_finished", queue=queue) == started
+    assert metrics.count("handler_finished", queue=queue, outcome="failed") == started
+    assert await count(db, "message", queue) == 1  # the failure was not recorded: the message is still queued
+    assert await count(db, "dead_letter", queue) == 0
+
+
+async def _started(queue) -> bool:
+    return "start" in handlers.CALLS[queue]
+
+
+async def _finished(metrics, queue) -> bool:
+    return metrics.count("handler_finished", queue=queue) > 0
 
 
 async def test_deduplicated_send_is_counted(mbus, metrics, db, prefix):

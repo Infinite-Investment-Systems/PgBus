@@ -23,7 +23,7 @@ The first public release, and the first alpha of 1.0. It is a rewrite of the con
 
 ### Added
 
-- **Metrics hooks** (`pgbus.metrics`): `Metrics` with no-op hooks for pulls, handler attempts and their outcome, dead letters, sends, publishes, notifications, leases, workers, process-pool recycling, queue depth and oldest-message age; `NullMetrics`, `InMemoryMetrics`, and adapters for Prometheus (`pgbus[prometheus]`) and OpenTelemetry (`pgbus[opentelemetry]`).
+- **Metrics hooks** (`pgbus.metrics`): `Metrics` with no-op hooks for pulls, handler attempts and their outcome, dead letters, sends, publishes, notifications, leases, workers, process-pool recycling, queue depth and oldest-message age; `NullMetrics`, `InMemoryMetrics`, and adapters for Prometheus (`pgbus[prometheus]`) and OpenTelemetry (`pgbus[opentelemetry]`). The outcome `stale` reports a leased attempt whose result was discarded because its lease had expired, and every `handler_started` is matched by a `handler_finished`, even when recording a failure raises.
 - **Structured logging** (`pgbus.logging`): the handled message's key, queue, type, correlation key and attempt on every log record, also from sub-process workers.
 - **The `pgbus` command** (also `python -m pgbus`): `schema ensure|migrate|version`, `queues`, `dead-letters`, `requeue`, `registrations`, `pause`, `resume`, `purge-log`.
 - Graceful shutdown: `stop(graceful_timeout)`, `run_until_signal()`, and `Host` as an async context manager.
