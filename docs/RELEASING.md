@@ -44,3 +44,7 @@ Test the setup without touching the real index by pointing a copy of the workflo
 
 In the repository settings, under **Environments**, create an environment named `pypi`. Recommended protection rules: required reviewers (so a release needs a second person's approval before it reaches PyPI) and deployment restricted to tags matching `v*`.
 
+
+## Name availability
+
+The distribution name `pgbus` was checked on 2026-10-17: `https://pypi.org/pypi/pgbus/json` returned 404, so no project of that name existed on PyPI then. Check again just before the first release; as noted above, a pending trusted publisher does not reserve the name.

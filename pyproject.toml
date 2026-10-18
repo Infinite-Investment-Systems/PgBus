@@ -13,7 +13,9 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Infinite Investment Systems" }]
 classifiers = [
     "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
@@ -22,7 +24,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
 ]
+keywords = ["postgresql", "message bus", "queue", "listen notify", "asyncio", "asyncpg"]
 dependencies = [
     "asyncpg>=0.29.0",
     "pydantic>=2.11.0",
@@ -55,6 +60,10 @@ pgbus = "pgbus.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
+Documentation = "https://github.com/Infinite-Investment-Systems/PgBus/tree/main/docs"
+Changelog = "https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Infinite-Investment-Systems/PgBus/issues"
+Source = "https://github.com/Infinite-Investment-Systems/PgBus"
 
 [tool.setuptools.dynamic]
 version = { attr = "pgbus.__version__" }
