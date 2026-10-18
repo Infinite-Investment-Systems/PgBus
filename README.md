@@ -1,10 +1,21 @@
 # PgBus
 
+[![CI](https://github.com/Infinite-Investment-Systems/PgBus/actions/workflows/ci.yml/badge.svg)](https://github.com/Infinite-Investment-Systems/PgBus/actions/workflows/ci.yml)
+<!-- The PyPI badges show "not found" until the first release is published. -->
+[![PyPI](https://img.shields.io/pypi/v/pgbus)](https://pypi.org/project/pgbus/)
+[![Python](https://img.shields.io/pypi/pyversions/pgbus)](https://pypi.org/project/pgbus/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/LICENSE)
+
 A message bus for Python on PostgreSQL: `LISTEN/NOTIFY` for wake-ups, `FOR UPDATE SKIP LOCKED` for exclusive dequeue, and nothing else to run.
 
 Producers send commands, publish events and defer work; hosts consume queues and run handlers in-process or in recycled worker processes. By default an in-process handler runs inside the transaction that dequeues its message, so the handler's database writes, the log entry and the removal of the message commit together, or not at all.
 
 <img width="512" height="512" alt="PGBUS_IMAGE" src="https://github.com/user-attachments/assets/620bdf23-c611-42fb-8019-6c773fec76f8" />
+
+> **Status: alpha.** 1.0.0a1 is the first public release. The API and the schema are what 1.0 is meant to be, but they may still change before 1.0.0 on the strength of feedback; pin the exact version and read the [changelog](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md) before upgrading.
+
+## Why PgBus
+If your application already keeps its state in PostgreSQL, PgBus gives you queues, events and retries without another broker to run, back up and keep consistent with the database. Its handlers can run inside the transaction that dequeues the message, so the handler's writes, any messages it sends and the removal of the message commit atomically: a crash or an exception never leaves a half-processed message behind, only a message that is attempted again (or, after its last attempt, dead-lettered).
 
 ## Features
 - Commands (`send`), events (`publish`, fan-out to every queue subscribed to a topic), delayed and scheduled messages (`defer`, `schedule`).
@@ -16,22 +27,23 @@ Producers send commands, publish events and defer work; hosts consume queues and
 - Handlers registered in code; the database holds routing metadata only.
 - Notifications sent after commit, debounced, or not at all (adaptive polling).
 - Metrics hooks with Prometheus and OpenTelemetry adapters, structured log records, and a `pgbus` command for inspection and dead-letter handling.
+- Fully typed (`py.typed`, checked with `mypy --strict`).
 
 ## Requirements
 - Python 3.10+
-- PostgreSQL 13+ (the test suite runs against 18)
+- PostgreSQL 13+ (CI runs the test suite against PostgreSQL 16)
 
 ## Install
 ```bash
-python -m pip install .
+python -m pip install --pre pgbus
 ```
-PgBus is not on PyPI yet. The distribution and the import package are both `pgbus`.
+`--pre` is needed while only alpha releases exist. Extras: `pgbus[prometheus]`, `pgbus[opentelemetry]`. The distribution and the import package are both `pgbus`. Until the first release reaches PyPI, install from a clone with `python -m pip install .`.
 
 ## Database setup
 ```bash
 pgbus schema ensure "$POSTGRES_URL"
 ```
-or `python -m pgbus.schema ensure "$POSTGRES_URL"`, or `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema: `registration`, `message`, `dead_letter`, `message_log` and `schema_version`. A database set up by PgBus 0.x needs `pgbus schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](docs/MIGRATION.md). Producers and hosts check the schema version and raise `SchemaVersionMismatch` when it is wrong.
+or `python -m pgbus.schema ensure "$POSTGRES_URL"`, or `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema: `registration`, `message`, `dead_letter`, `message_log` and `schema_version`. A database set up by PgBus 0.x needs `pgbus schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md). Producers and hosts check the schema version and raise `SchemaVersionMismatch` when it is wrong.
 
 ## Quick start
 
@@ -131,7 +143,7 @@ The routing metadata is written to `pgbus.registration` when the host starts (`a
 - **Leased**: the message is claimed with a lease (`locked_until`), the handler runs with no transaction open while the lease is renewed, and a second short transaction deletes, reschedules or dead-letters it. If the host dies the lease expires and the message becomes visible again; a message whose leases keep expiring is dead-lettered after `max_attempts`. Use it for long handlers. `context.connection` is `None`.
 - **Sub-process** handlers (`isolation="pool"` or `"fresh"`) always run leased, get no bus, connection or state, and must be module-level functions. Workers are started with `spawn`, so the application's main module must be import-safe (`if __name__ == "__main__":`).
 
-What each mode guarantees is spelled out in [docs/GUARANTEES.md](docs/GUARANTEES.md).
+What each mode guarantees is spelled out in [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md).
 
 Raise `NoRetry` to dead-letter a message without further attempts (also from a sub-process).
 
@@ -171,7 +183,7 @@ bus = await Bus.from_connection_string(POSTGRES_URL, metrics=PrometheusMetrics()
 # or OpenTelemetryMetrics() (pip install pgbus[opentelemetry]), or InMemoryMetrics() for tests and debugging
 host = Host(bus, POSTGRES_URL, HostSettings(metrics_sample_interval_seconds=15))
 ```
-Hooks: `message_pulled`, `handler_started`, `handler_finished` (outcome `ok`, `failed`, `timed_out`, `dead_lettered`, `cancelled` or `stale`, with duration and attempt), `message_dead_lettered`, `message_sent` (with `deduplicated`), `message_published` (with the fan-out), `notification_sent`, `lease_renewed`, `lease_expired`, `worker_started`, `worker_stopped`, `process_pool_worker_recycled`, and the sampled gauges `queue_depth` and `oldest_message_age`. Every hook does nothing by default, so a subclass overrides only what it needs; an exception in a hook is ignored. `await bus.queue_depth()` and `await bus.dead_letter_count()` query the counts directly. What to alert on: [docs/OPERATIONS.md](docs/OPERATIONS.md#monitoring).
+Hooks: `message_pulled`, `handler_started`, `handler_finished` (outcome `ok`, `failed`, `timed_out`, `dead_lettered`, `cancelled` or `stale`, with duration and attempt), `message_dead_lettered`, `message_sent` (with `deduplicated`), `message_published` (with the fan-out), `notification_sent`, `lease_renewed`, `lease_expired`, `worker_started`, `worker_stopped`, `process_pool_worker_recycled`, and the sampled gauges `queue_depth` and `oldest_message_age`. Every hook does nothing by default, so a subclass overrides only what it needs; an exception in a hook is ignored. `await bus.queue_depth()` and `await bus.dead_letter_count()` query the counts directly. What to alert on: [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md#monitoring).
 
 ## Logging
 PgBus logs under `pgbus.*` and never configures logging itself. At INFO it logs lifecycle events and one WARNING per dead letter; per-message detail (including retried failures) is DEBUG; payloads are never logged.
@@ -206,7 +218,7 @@ pgbus schema version
 - Dead letters keep the message key. `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, `message_type=`, `limit=`, `all=True`) moves them back.
 - `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts hear about changes at once through `pgbus_registration_changed`; producers within `registration_ttl_seconds`, or at once with `watch_registrations=True`.
 - The same from a shell: `pgbus requeue`, `pgbus pause`/`resume` (see [Command line](#command-line)).
-- Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring): [docs/OPERATIONS.md](docs/OPERATIONS.md).
+- Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring): [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md).
 
 ## Errors
 Everything PgBus raises on purpose derives from `PgBusError`: `RegistrationNotFound`, `DuplicateMessage`, `HandlerTimeout`, `PoolAcquireTimeout`, `SchemaVersionMismatch`, `SubProcessHandlerError`, and `NoRetry`. Database and other errors reach you unwrapped.
@@ -214,13 +226,18 @@ Everything PgBus raises on purpose derives from `PgBusError`: `RegistrationNotFo
 ## Developing
 - `python -m pip install -e .[dev]`
 - `python -m examples.consumer` and `python -m examples.producer` run a small demo against `POSTGRES_URL`.
-- `python -m pytest` runs the integration tests. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite creates or migrates the `pgbus` schema there, uses uniquely named queues and deletes its rows afterwards, creates a test-only table `public.pgbus_test_side_effect`, and creates and drops scratch databases (`pgbus_test_*`) for the schema tests, which are skipped if the role cannot create databases. Without `POSTGRES_URL` every test is skipped.
+- `python -m pytest` runs the integration tests. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite creates or migrates the `pgbus` schema there, uses uniquely named queues and deletes its rows afterwards, creates a test-only table `public.pgbus_test_side_effect`, and creates and drops scratch databases (`pgbus_test_*`) for the schema tests, which are skipped if the role cannot create databases. Without `POSTGRES_URL` only the tests marked `no_database` run.
+- `ruff check .`, `ruff format --check .` and `mypy` must pass too. [CONTRIBUTING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CONTRIBUTING.md) has the details, including a one-line Docker command for a test database.
 
 ## Documentation
-- [docs/GUARANTEES.md](docs/GUARANTEES.md): delivery, ordering and duplicate semantics.
-- [docs/OPERATIONS.md](docs/OPERATIONS.md): running PgBus in production.
-- [docs/MIGRATION.md](docs/MIGRATION.md): upgrading from 0.x.
-- [docs/DESIGN_REVIEW.md](docs/DESIGN_REVIEW.md): the review and roadmap behind 1.0.
+The guides live in the [docs folder](https://github.com/Infinite-Investment-Systems/PgBus/tree/main/docs):
+- [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md): delivery, ordering and duplicate semantics.
+- [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md): running PgBus in production.
+- [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md): upgrading from 0.x.
+- [docs/RELEASING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/RELEASING.md): how releases are made.
+- [docs/DESIGN_REVIEW.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DESIGN_REVIEW.md): the review and roadmap behind 1.0.
+
+Also: [CHANGELOG.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md), [CONTRIBUTING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CONTRIBUTING.md), [SECURITY.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/SECURITY.md) (report vulnerabilities privately) and the [Code of Conduct](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CODE_OF_CONDUCT.md).
 
 ## License
-MIT. See `LICENSE`. `pgbus/listener.py` is derived from [asyncpg-listen](https://github.com/anna-money/asyncpg-listen) (MIT, Copyright (c) 2021 Yury Pliner); see `THIRD_PARTY_NOTICES.md`.
+MIT. See [LICENSE](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/LICENSE). `pgbus/listener.py` is derived from [asyncpg-listen](https://github.com/anna-money/asyncpg-listen) (MIT, Copyright (c) 2021 Yury Pliner); see [THIRD_PARTY_NOTICES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/THIRD_PARTY_NOTICES.md).

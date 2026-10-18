@@ -222,7 +222,7 @@ Status: done (2026-10-17). Each bullet names the commit that delivered it.
 - Done (`c54c85f`): sub-process handlers in a persistent `ProcessPool` with `max_tasks_per_child`, `isolation` (`inproc`, `pool`, `fresh`), RSS-based recycling measured in the child, kill-and-replace on timeout, exit-code check, structured results, always leased (P1-8, P0-5, section 6).
 - Done: README rewritten for 1.0; `docs/GUARANTEES.md`, `docs/OPERATIONS.md` and `docs/MIGRATION.md` added (P2-8 in part, P2-12).
 - Tests: `tests/test_registry.py`, `test_schema.py` (including the v1-to-v2 migration of a database populated by the old `setup.sql`, and 20 parallel sends of one payload inserting one row), `test_execution.py` (handler writes commit and roll back with the delete, no lock or open transaction during a back-off, lease expiry, renewal and release), `test_polling.py`, `test_notify.py` (after-commit NOTIFY, `notify_mode="off"` delivering within the poll interval, debouncing), `test_registration_cache.py` and `test_process_pool.py` (recycling after `max_tasks_per_child`, RSS recycling, `fresh`, replacement after a timeout).
-- Still open from the review: headers JSONB (deferred to 1.1 by decision), metrics hooks and structured logging (Phase 3, since done), CI, lint and type checking (Phase 4).
+- Still open from the review: headers JSONB (deferred to 1.1 by decision), metrics hooks and structured logging (Phase 3, since done), CI, lint and type checking (Phase 4, since done).
 
 ### Phase 3: operability
 
@@ -239,11 +239,17 @@ Status: done (2026-10-17). Each bullet names the commit that delivered it.
 
 ### Phase 4: open-source readiness
 
-- `tests/` with pytest + pytest-asyncio + a Postgres service (testcontainers or `pytest-pg`), run in GitHub Actions on 3.10 to 3.13.
-- `ruff`, `mypy --strict` on the package, `py.typed`.
-- Docs: guarantees, handler contract, operations guide, migration guide, architecture diagram, CHANGELOG, CONTRIBUTING, SECURITY, CODE_OF_CONDUCT, issue templates.
-- Examples directory replacing the root test scripts.
-- Release automation to PyPI with trusted publishing; confirm the `pgbus` name is available.
+Status: done (2026-10-17). Each bullet names the commit that delivered it.
+
+- Done (`958719c`): `ruff` (line length 120; rules E, F, W, I, UP, B, ASYNC; isort-style imports) and `ruff format` over `pgbus/`, `tests/` and `examples/`, configured in `pyproject.toml`.
+- Done (`f0aa4b1`): `mypy --strict` on the package, targeting Python 3.10, and `py.typed`. asyncpg has no type information, so a per-module override types it as `Any`; one targeted `# type: ignore[attr-defined]` remains (`BaseContext.Process`). Two misuse paths now raise clearer errors (`defer`/`schedule` of a message without a queue or type raises `RegistrationNotFound`; `RetryPolicy.backoff_seconds()` on an unresolved policy raises `ValueError`).
+- Done (`e55cf99`): `.github/workflows/ci.yml`: Python 3.10 to 3.13 on ubuntu-latest against a `postgres:16` service container (ruff, mypy, pytest with JUnit and coverage XML uploaded as artifacts); a Windows job on Python 3.12 without a database running the tests marked `no_database` (the process pool's spawn path among them); a packaging job (`python -m build`, `twine check --strict`, installing the wheel and running `pgbus --help`). Deviation: the database is a GitHub Actions service container rather than testcontainers or `pytest-pg`, so the suite keeps reading `POSTGRES_URL` and needs no Docker access from Python. Without `POSTGRES_URL` only `no_database` tests run instead of none.
+- Done (`0d6f51c`): `.github/workflows/release.yml`: on a published GitHub release for a tag `v*`, check the tag against `pgbus.__version__`, build, `twine check`, and publish with trusted publishing (`pypa/gh-action-pypi-publish`, environment `pypi`, `id-token: write`); `docs/RELEASING.md`.
+- Done (`cebc3a6`): `CONTRIBUTING.md`, `SECURITY.md` (with the trust model), `CODE_OF_CONDUCT.md` (Contributor Covenant 2.1), issue and pull request templates, `CHANGELOG.md` (Keep a Changelog, 1.0.0a1 against 0.1.0), `.editorconfig`, `.gitignore` additions. Guarantees, handler contract, operations and migration guides were written in Phase 2 and the examples directory replaced the root scripts in `738faff`.
+- Done (`73c67d7`): the sdist carries the docs, the community files, the examples and the whole test package; `project.urls` (Documentation, Changelog, Issues, Source) and classifiers (Alpha, Framework :: AsyncIO, Typing :: Typed). `pip install .` in a fresh virtualenv and the installed `pgbus` console script were verified. The name `pgbus` was free on PyPI on 2026-10-17 (`https://pypi.org/pypi/pgbus/json` returned 404).
+- Done (`fd53c1d`): metrics outcome `stale` for a leased attempt whose result was discarded after its lease expired, and `handler_finished` emitted even when the failure bookkeeping raises, so in-progress gauges cannot leak (both from the Phase 3 review).
+- Done (this commit): README for a first-time reader (badges, "Why PgBus", install, status note, absolute links so the PyPI page works).
+- Still open: an architecture diagram; mypy on the tests (they are linted but not type-checked); the throughput benchmark of section 5. The GitHub workflows have been validated by parsing and by reading the actions' documented inputs only: their first run on GitHub is their real test.
 
 ## 5. Verification plan
 
