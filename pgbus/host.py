@@ -237,7 +237,8 @@ class Host:
         """Upsert the routing metadata of every registered handler into pgbus.registration.
 
         is_active is left as it is, so a registration paused with Bus.set_registration_active() stays paused
-        across restarts. The change is announced on pgbus_registration_changed.
+        across restarts. handler_name records each handler's dotted name, for operators; it is never read for
+        dispatch. The change is announced on pgbus_registration_changed.
         """
         async with self._pool_connection() as conn:
             async with self._bus._transaction(conn):
@@ -248,13 +249,13 @@ class Host:
                         """INSERT INTO pgbus.registration
                                 (queue_name, message_type, topic_name, description, run_as_subprocess,
                                  prevent_duplication, keep_log, max_attempts, backoff_base_seconds, backoff_factor,
-                                 max_backoff_seconds)
-                            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+                                 max_backoff_seconds, handler_name)
+                            VALUES($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
                             ON CONFLICT (queue_name, message_type)
                             DO UPDATE SET topic_name=$3, description=$4, run_as_subprocess=$5,
                                           prevent_duplication=$6, keep_log=$7, max_attempts=$8,
                                           backoff_base_seconds=$9, backoff_factor=$10, max_backoff_seconds=$11,
-                                          updated_at=STATEMENT_TIMESTAMP()""",
+                                          handler_name=$12, updated_at=STATEMENT_TIMESTAMP()""",
                         r.queue_name,
                         r.message_type,
                         r.topic_name,
@@ -266,6 +267,7 @@ class Host:
                         r.backoff_base_seconds,
                         r.backoff_factor,
                         r.max_backoff_seconds,
+                        r.handler_name,
                     )
         self._logger.debug("Synchronised %d registrations", len(self.registry))
 

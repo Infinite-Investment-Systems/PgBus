@@ -135,6 +135,8 @@ async def test_registrations_pause_and_resume(bus, db, prefix, monkeypatch):
     code, output = await run("registrations", POSTGRES_URL)
     assert code == 0 and output.splitlines()[0].split()[:4] == ["QUEUE", "TYPE", "TOPIC", "ACTIVE"]
     assert row_for(output, queue)[:4] == [queue, "msg", prefix + "topic", "yes"]
+    assert output.splitlines()[0].split()[-1] == "HANDLER"
+    assert row_for(output, queue)[-1] == "tests.handlers.ok_handler"
 
     assert await run("pause", POSTGRES_URL, queue, "msg") == (0, f"msg@{queue} paused\n")
     assert await db.fetchval("SELECT is_active FROM pgbus.registration WHERE queue_name = $1", queue) is False

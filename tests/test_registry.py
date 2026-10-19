@@ -11,7 +11,7 @@ from tests import handlers
 from tests.conftest import count, listener_pid, new_host, register, registration, running_host, wait_until
 
 
-async def test_registration_table_has_no_handler_column(db):
+async def test_registration_table_has_no_handler_function_column(db):
     columns = {
         r["column_name"]
         for r in await db.fetch(
@@ -19,7 +19,7 @@ async def test_registration_table_has_no_handler_column(db):
             " WHERE table_schema = 'pgbus' AND table_name = 'registration'"
         )
     }
-    assert "handler_function" not in columns
+    assert "handler_function" not in columns and "handler_name" in columns
     assert {"max_attempts", "backoff_base_seconds", "backoff_factor", "max_backoff_seconds"} <= columns
 
 
@@ -73,6 +73,37 @@ async def test_sync_stores_routing_metadata_and_bumps_updated_at(bus, db, prefix
         await db.fetchval("SELECT inserted_at FROM pgbus.registration WHERE queue_name = $1", queue)
         == row["inserted_at"]
     )
+
+
+async def test_sync_writes_the_handler_name(bus, db, prefix):
+    queue = prefix + "hname"
+    registry = Registry()
+
+    @registry.handler(queue, "nested")
+    async def local_handler(context, message):
+        pass
+
+    registry.register(queue, "msg", handlers.ok_handler)
+    assert registry.get(queue, "msg").registration.handler_name == "tests.handlers.ok_handler"
+
+    host = new_host(bus)
+    host.registry = registry
+    # An operator's value is overwritten by the next sync: the column reflects the running code.
+    await db.execute(
+        "INSERT INTO pgbus.registration(queue_name, message_type, handler_name) VALUES ($1, 'msg', 'old.value')",
+        queue,
+    )
+    await host.sync_registrations()
+
+    rows = await db.fetch(
+        "SELECT message_type, handler_name FROM pgbus.registration WHERE queue_name = $1 ORDER BY 1", queue
+    )
+    assert [tuple(r) for r in rows] == [
+        ("msg", "tests.handlers.ok_handler"),
+        ("nested", f"{__name__}.test_sync_writes_the_handler_name.<locals>.local_handler"),
+    ]
+    await bus.load_registrations()
+    assert bus._registrations[(queue, "msg")].handler_name == "tests.handlers.ok_handler"
 
 
 async def test_send_to_an_unregistered_pair_raises(bus, prefix):

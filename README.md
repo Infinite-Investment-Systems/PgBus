@@ -136,7 +136,7 @@ await bus.flush_notifications(conn)   # forgetting it costs latency only: hosts 
 | `isolation` | `"inproc"` | `"pool"` (same as `run_as_subprocess=True`): a recycled worker process; `"fresh"`: a new process per message. |
 | `description` | `None` | Free text stored in the table. |
 
-The routing metadata is written to `pgbus.registration` when the host starts (`await host.sync_registrations()` does it earlier). The table never names code: nobody with write access to it can make a host run anything.
+The routing metadata is written to `pgbus.registration` when the host starts (`await host.sync_registrations()` does it earlier). The table records each handler's dotted name in `handler_name`, for operators, but never decides which code runs: nobody with write access to it can make a host run anything.
 
 ## Execution modes
 - **Transactional** (default in-process): the handler runs inside the worker's transaction, in a savepoint. Use `context.connection` for writes that must commit with the message, and `context.send/publish/defer/schedule` for follow-up messages. A failed attempt's writes are rolled back, and the message is rescheduled in the same short transaction. Never `COMMIT` or `ROLLBACK` on `context.connection`.

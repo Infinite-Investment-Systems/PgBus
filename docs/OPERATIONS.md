@@ -133,7 +133,7 @@ Records the host emits while handling a message carry `message_key`, `queue_name
 | `pgbus queues` | Per queue: pending (due, not leased), scheduled in the future, leased, oldest pending age, messages with attempts > 0, dead letters. |
 | `pgbus dead-letters [--queue Q] [--type T] [--limit N]` | Newest dead letters with key, attempts, capture time and the exception line of the last error. |
 | `pgbus requeue --key K ... \| --queue Q [--type T] \| --all [--limit N]` | Moves dead letters back (oldest first) and notifies their queues. |
-| `pgbus registrations` | The routing table, with `is_active`. |
+| `pgbus registrations` | The routing table, with `is_active` and the handler's dotted name (`handler_name`). |
 | `pgbus pause Q T` / `pgbus resume Q T` | Pauses or resumes a registration; hosts react at once. |
 | `pgbus purge-log --older-than DAYS [--batch N]` | The `message_log` retention job above. |
 | `pgbus schema ensure\|migrate\|version` | See [Schema](#schema). |

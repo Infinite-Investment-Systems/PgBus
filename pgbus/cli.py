@@ -259,7 +259,7 @@ async def _registrations(dsn: str, args: argparse.Namespace, out: TextIO) -> int
         await conn.close()
     _table(
         out,
-        ["QUEUE", "TYPE", "TOPIC", "ACTIVE", "SUBPROCESS", "DEDUP", "LOG", "MAX ATTEMPTS"],
+        ["QUEUE", "TYPE", "TOPIC", "ACTIVE", "SUBPROCESS", "DEDUP", "LOG", "MAX ATTEMPTS", "HANDLER"],
         [
             [
                 r["queue_name"],
@@ -270,6 +270,7 @@ async def _registrations(dsn: str, args: argparse.Namespace, out: TextIO) -> int
                 _yes(r["prevent_duplication"]),
                 _yes(r["keep_log"]),
                 r["max_attempts"] if r["max_attempts"] is not None else "default",
+                r["handler_name"] or "-",
             ]
             for r in rows
         ],

@@ -174,6 +174,7 @@ class Registry:
                 message_type=message_type,
                 topic_name=topic_name,
                 description=description,
+                handler_name=handler_name(handler),
                 run_as_subprocess=in_subprocess,
                 prevent_duplication=prevent_duplication,
                 keep_log=keep_log,
@@ -220,6 +221,11 @@ class Registry:
         for entry in self:
             if entry.run_as_subprocess:
                 _check_importable(entry.handler)
+
+
+def handler_name(handler: Handler) -> str:
+    """The dotted name stored in pgbus.registration.handler_name: module.qualname, truncated to the column's 255."""
+    return f"{handler.__module__}.{handler.__qualname__}"[:255]
 
 
 def _check_importable(handler: Handler) -> None:

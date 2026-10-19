@@ -31,7 +31,9 @@ class Message(BaseModel):
 class Registration(BaseModel):
     """A row of pgbus.registration: routing metadata only (the handler itself lives in the host's Registry).
 
-    The retry columns are None when the host's defaults apply.
+    The retry columns are None when the host's defaults apply. handler_name is informational: the dotted name
+    (module.qualname) of the handler a host registered, written by Host.sync_registrations() and never used for
+    dispatch (except by Registry.from_database()).
     """
 
     id: int | None = None
@@ -39,6 +41,7 @@ class Registration(BaseModel):
     message_type: str
     topic_name: str | None = None
     description: str | None = None
+    handler_name: str | None = None
     run_as_subprocess: bool = False
     is_active: bool = True
     prevent_duplication: bool = True
