@@ -77,7 +77,7 @@ Consequences:
 
 ## Notifications and latency
 
-Notifications only make delivery faster; they are never needed for correctness. Hosts poll each queue adaptively (every 1 s after finding work, backing off to `poll_interval_seconds`), so a message whose notification was lost, debounced, turned off (`notify_mode="off"`) or never flushed (`flush_notifications` forgotten after your own transaction) is still delivered, within the poll interval. Deferred and scheduled messages are announced when they are enqueued; a host that hears it, or that finds nothing due on any pull, arms a timer for the earliest future message, and the same poll is the backstop.
+Notifications only make delivery faster; they are never needed for correctness. Hosts poll each queue adaptively (every 1 s after finding work, backing off to `poll_interval_seconds`), so a message whose notification was lost, turned off (`notify_mode="off"`) or never flushed (`flush_notifications` forgotten after your own transaction) is still delivered, within the poll interval. Deferred and scheduled messages are announced when they are enqueued; a host that hears it, or that finds nothing due on any pull, arms a timer for the earliest future message, and the same poll is the backstop.
 
 ## Shutdown
 

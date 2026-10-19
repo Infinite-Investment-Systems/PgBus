@@ -614,9 +614,7 @@ class Host:
             if outcome is None:
                 return False
             # Messages the handler sent through the worker's transaction are announced now that it has committed.
-            await self._bus.flush_notifications(
-                conn, mode=self._setting.notify_mode, debounce_ms=self._setting.notify_debounce_ms
-            )
+            await self._bus.flush_notifications(conn, mode=self._setting.notify_mode)
             if isinstance(outcome, tuple):
                 await self._run_leased(*outcome, conn)
             return True

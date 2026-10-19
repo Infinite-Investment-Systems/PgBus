@@ -32,8 +32,8 @@ class _Default(enum.Enum):
 
 _DEFAULT = _Default.TOKEN
 
-NotifyMode = Literal["after_commit", "debounced", "off"]
-NOTIFY_MODES = ("after_commit", "debounced", "off")
+NotifyMode = Literal["after_commit", "off"]
+NOTIFY_MODES = ("after_commit", "off")
 
 # Registration changes (register, unregister, activate) are announced on this channel after they commit, so
 # producers drop their registration cache and hosts reload their flags. No queue may have this name.
@@ -73,7 +73,6 @@ class Bus:
         acquire_timeout: float | None = 30,
         *,
         notify_mode: NotifyMode = "after_commit",
-        notify_debounce_ms: float = 50,
         registration_ttl_seconds: float = 60,
         dsn: str | None = None,
         metrics: Metrics | None = None,
@@ -83,11 +82,8 @@ class Bus:
             pg_pool: The asyncpg pool used whenever a call is made without conn=.
             acquire_timeout: Seconds to wait for a free pool connection before raising PoolAcquireTimeout;
                              None waits forever.
-            notify_mode: "after_commit" (default): one NOTIFY per queue after each commit. "debounced": at
-                         most one NOTIFY per queue every notify_debounce_ms in this process, with a trailing
-                         one so the last message of a burst is announced. "off": never notify; hosts find
-                         messages by polling.
-            notify_debounce_ms: The window of "debounced" mode.
+            notify_mode: "after_commit" (default): one NOTIFY per queue after each commit. "off": never
+                         notify; hosts find messages by polling.
             registration_ttl_seconds: How long the registration cache is trusted before it is reloaded.
             dsn: When given, the bus also LISTENs on pgbus_registration_changed (on its own connection, opened
                  on the first registration lookup) and drops its cache as soon as a registration changes.
@@ -98,13 +94,10 @@ class Bus:
         """
         if notify_mode not in NOTIFY_MODES:
             raise ValueError(f"notify_mode must be one of {NOTIFY_MODES}, not {notify_mode!r}")
-        if notify_debounce_ms < 0:
-            raise ValueError("notify_debounce_ms must not be negative")
         self.pool = pg_pool
         self.metrics: Metrics = metrics if metrics is not None else NullMetrics()
         self.acquire_timeout = acquire_timeout
         self.notify_mode: NotifyMode = notify_mode
-        self.notify_debounce_ms = notify_debounce_ms
         if registration_ttl_seconds < 0:
             raise ValueError("registration_ttl_seconds must not be negative")
         self.registration_ttl_seconds = registration_ttl_seconds
@@ -115,10 +108,6 @@ class Bus:
         self._schema_checked = False
         # Queues touched by sends inside a transaction PgBus does not own, per connection.
         self._pending: weakref.WeakKeyDictionary[asyncpg.connection.Connection, set[str]] = weakref.WeakKeyDictionary()
-        # Debounced mode: when each queue was last notified, and the trailing notifications still to send.
-        self._last_notified: dict[str, float] = {}
-        self._trailing: dict[str, float] = {}
-        self._trailing_task: asyncio.Task[None] | None = None
 
     @classmethod
     async def from_connection_string(
@@ -130,7 +119,6 @@ class Bus:
         acquire_timeout: float | None = 30,
         check_schema: bool = True,
         notify_mode: NotifyMode = "after_commit",
-        notify_debounce_ms: float = 50,
         registration_ttl_seconds: float = 60,
         watch_registrations: bool = False,
         metrics: Metrics | None = None,
@@ -145,7 +133,7 @@ class Bus:
             acquire_timeout: Seconds to wait for a free pool connection; None waits forever.
             check_schema: Raise SchemaVersionMismatch right away when the database schema is not the version
                           this release needs (otherwise the first registration lookup checks it).
-            notify_mode, notify_debounce_ms, registration_ttl_seconds, metrics: See Bus().
+            notify_mode, registration_ttl_seconds, metrics: See Bus().
             watch_registrations: Also LISTEN for registration changes, on one more dedicated connection to the
                                  same database (it must not go through PgBouncer's transaction mode), and drop
                                  the cache as soon as one is announced. Off by default: the cache then follows
@@ -163,7 +151,6 @@ class Bus:
             pg_pool=pool,
             acquire_timeout=acquire_timeout,
             notify_mode=notify_mode,
-            notify_debounce_ms=notify_debounce_ms,
             registration_ttl_seconds=registration_ttl_seconds,
             dsn=connection_string if watch_registrations else None,
             metrics=metrics,
@@ -177,20 +164,11 @@ class Bus:
         return bus
 
     async def close(self) -> None:
-        """Stop watching registrations, send any trailing debounced notifications, then close the pool."""
+        """Stop watching registrations, then close the pool."""
         watch = self._watch_task
         if watch is not None and not watch.done():
             watch.cancel()
             await asyncio.wait({watch})
-        task = self._trailing_task
-        if task is not None and not task.done():
-            task.cancel()
-            await asyncio.wait({task})
-        if self._trailing:
-            queues, self._trailing = list(self._trailing), {}
-            with contextlib.suppress(Exception):
-                async with self.connection() as conn:
-                    await self._notify_now(conn, queues)
         await self.pool.close()
 
     async def __aenter__(self) -> Bus:
@@ -277,9 +255,7 @@ class Bus:
         """Forget the notifications remembered on `conn`, after its transaction rolled back."""
         self._pending.pop(_raw_connection(conn), None)
 
-    async def flush_notifications(
-        self, conn: asyncpg.connection.Connection, *, mode: NotifyMode | None = None, debounce_ms: float | None = None
-    ) -> None:
+    async def flush_notifications(self, conn: asyncpg.connection.Connection, *, mode: NotifyMode | None = None) -> None:
         """Notify every queue that got a message in the transaction just committed on `conn`.
 
         Call it after committing a transaction in which you passed conn= to send/publish/defer/schedule:
@@ -288,7 +264,7 @@ class Bus:
                 await bus.send("q", "t", payload, conn=conn)
             await bus.flush_notifications(conn)
 
-        `mode` and `debounce_ms` override the bus's notify_mode and notify_debounce_ms for this call.
+        `mode` overrides the bus's notify_mode for this call.
         """
         if conn.is_in_transaction():
             raise RuntimeError("flush_notifications() must be called after the transaction has committed")
@@ -301,11 +277,6 @@ class Bus:
             queues.discard(REGISTRATION_CHANNEL)
             await self._notify_now(conn, [REGISTRATION_CHANNEL])
         if not queues or mode == "off":
-            return
-        if mode == "debounced":
-            due = self._debounce(queues, self.notify_debounce_ms if debounce_ms is None else debounce_ms)
-            if due:
-                await self._notify_now(conn, due)
             return
         await self._notify_now(conn, queues)
 
@@ -321,43 +292,6 @@ class Bus:
         for queue in queues:
             if queue != REGISTRATION_CHANNEL:
                 emit(self.metrics, "notification_sent", queue)
-
-    def _debounce(self, queues: set[str], window_ms: float) -> list[str]:
-        """The queues to notify now; the others get one trailing notification at the end of their window."""
-        loop = asyncio.get_running_loop()
-        now = loop.time()
-        window = window_ms / 1000
-        due_now = []
-        for queue in queues:
-            if queue in self._trailing:
-                continue  # already announced at the end of the current window
-            last = self._last_notified.get(queue)
-            if last is None or now - last >= window:
-                due_now.append(queue)
-                self._last_notified[queue] = now
-            else:
-                self._trailing[queue] = last + window
-        if self._trailing and (self._trailing_task is None or self._trailing_task.done()):
-            self._trailing_task = loop.create_task(self._send_trailing(), name="pgbus.bus.debounce")
-        return due_now
-
-    async def _send_trailing(self) -> None:
-        loop = asyncio.get_running_loop()
-        while self._trailing:
-            await asyncio.sleep(max(0.0, min(self._trailing.values()) - loop.time()))
-            now = loop.time()
-            due = [q for q, when in self._trailing.items() if when <= now]
-            for queue in due:
-                del self._trailing[queue]
-                self._last_notified[queue] = now
-            if not due:
-                continue
-            try:
-                async with self.connection() as conn:
-                    await self._notify_now(conn, due)
-            except Exception:
-                # Hosts poll, so a lost notification costs latency only.
-                logger.warning("Could not send debounced notifications for %s", due, exc_info=True)
 
     # ----------------------------------------------------------------------------------------------------------
     # Producing

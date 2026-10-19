@@ -76,8 +76,8 @@ class HostSettings(BaseSettings):
     # Seconds the host waits for a free pool connection before raising PoolAcquireTimeout; None waits forever.
     pool_acquire_timeout_seconds: float | None = Field(default=30, gt=0)
     # How the host announces messages that handlers send in their transaction (context.send/publish/defer):
-    # "after_commit", "debounced" or "off", as Bus(notify_mode=...). None uses the bus's mode.
-    notify_mode: Literal["after_commit", "debounced", "off"] | None = None
+    # "after_commit" or "off", as Bus(notify_mode=...). None uses the bus's mode.
+    notify_mode: Literal["after_commit", "off"] | None = None
     # Sub-process handlers (isolation "pool") run in a persistent pool of worker processes: subprocess_pool_size
     # workers (default: one per consumed queue), each replaced after max_tasks_per_child messages, or after a
     # message that left its resident memory above subprocess_max_rss_mb (measured in the worker with psutil, or
@@ -89,7 +89,6 @@ class HostSettings(BaseSettings):
     # How long the host trusts its copy of its registrations' flags (is_active, keep_log, retry policy) when no
     # pgbus_registration_changed notification arrives.
     registration_ttl_seconds: float = Field(default=60, ge=0)
-    notify_debounce_ms: float | None = Field(default=None, ge=0)
     # Report queue_depth and oldest_message_age (see pgbus.metrics) for every consumed queue this often, in
     # seconds; None (the default) samples nothing. Each sample is one query on a pool connection.
     metrics_sample_interval_seconds: float | None = Field(default=None, gt=0)

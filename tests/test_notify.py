@@ -103,22 +103,6 @@ async def test_notify_mode_off_still_delivers_within_the_poll_interval(bus, db, 
     assert latency < 2 + 1  # the poll interval plus slack
 
 
-async def test_debounced_mode_coalesces_a_burst_and_announces_its_end(bus, db, prefix):
-    queue = prefix + "burst"
-    await register(bus, registration(queue, "ok_handler"))
-    debounced = Bus(bus.pool, notify_mode="debounced", notify_debounce_ms=300)
-
-    async with listening(queue) as received:
-        for i in range(20):
-            await debounced.send(queue, "msg", payload=f"m{i}")
-        last_send = time.monotonic()
-        await asyncio.sleep(1)
-
-    assert 2 <= len(received) <= 4, received  # one at the start, trailing ones at the end of each window
-    assert received[-1][0] >= last_send - 0.05  # the end of the burst was announced
-    assert all(p == "" for _, _, p in received)
-
-
 async def test_a_failed_attempt_sends_no_notification_for_its_rolled_back_sends(bus, db, prefix):
     """The handler's send rolls back with the attempt's savepoint, and so does its pending NOTIFY."""
     forwarder, sink = prefix + "fwdfail", prefix + "fwdsink"

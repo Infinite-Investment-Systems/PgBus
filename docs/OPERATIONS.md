@@ -31,8 +31,7 @@ Each committed send produces at most one `NOTIFY` per queue, with an empty paylo
 
 | `notify_mode` | When to use it |
 |---|---|
-| `"after_commit"` (default) | Most installations. Latency of a few milliseconds. |
-| `"debounced"` | Producers that send hundreds or thousands of messages per second to the same queues. At most one notification per queue every `notify_debounce_ms` (default 50) per process, plus a trailing one at the end of a burst. Adds up to `notify_debounce_ms` of latency. |
+| `"after_commit"` (default) | Most installations. Latency of a few milliseconds. A producer that sends many messages in one transaction still issues one notification per queue. |
 | `"off"` | The hottest queues, or storage with slow fsync, where NOTIFY becomes the bottleneck. Hosts rely on their adaptive poll: about 1 s while a queue has work, up to `poll_interval_seconds` when it has been idle. |
 
 Set it on `Bus(notify_mode=...)` for producers and on `HostSettings.notify_mode` for messages that handlers send in their transaction. Registration change notifications are always sent.
@@ -103,7 +102,7 @@ What to alert on (Prometheus names; OpenTelemetry uses the dotted equivalents):
 | Sub-process workers crash | `rate(pgbus_process_pool_recycled_total{reason=~"crashed\|killed"}[15m])` | above 0 |
 | Consumers are idle while work waits | `pgbus_workers_active == 0` and `pgbus_queue_depth > 0` | for longer than the poll interval |
 
-Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered`, `cancelled` (the host stopped mid-attempt) and `stale` (leased mode: the attempt finished after its lease expired and another worker had claimed the message, so its result was discarded; any occurrence is worth investigating, see `lease_seconds`). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how much `notify_mode="debounced"` saves.
+Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered`, `cancelled` (the host stopped mid-attempt) and `stale` (leased mode: the attempt finished after its lease expired and another worker had claimed the message, so its result was discarded; any occurrence is worth investigating, see `lease_seconds`). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how many sends share a notification.
 
 ### Logs
 

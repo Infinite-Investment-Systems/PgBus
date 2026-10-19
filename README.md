@@ -25,7 +25,7 @@ If your application already keeps its state in PostgreSQL, PgBus gives you queue
 - Atomic duplicate prevention, priorities, correlation keys, an optional processing log.
 - Sub-process handlers in a recycled process pool, for handlers whose memory must be returned to the operating system.
 - Handlers registered in code; the database holds routing metadata only.
-- Notifications sent after commit, debounced, or not at all (adaptive polling).
+- Notifications sent after commit, or not at all (adaptive polling).
 - Metrics hooks with Prometheus and OpenTelemetry adapters, structured log records, and a `pgbus` command for inspection and dead-letter handling.
 - Fully typed (`py.typed`, checked with `mypy --strict`).
 
@@ -157,7 +157,7 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 | `handler_timeout_seconds` | `None` | Limit per attempt; a timed-out attempt counts as failed, and a sub-process worker is killed. |
 | `lease_seconds` | 60 | Leased mode claim length; renewed every third of it. |
 | `poll_interval_seconds` | 60 | Longest gap between polls of a queue. Polling is adaptive: 1 s after finding work, doubling to this. |
-| `notify_mode`, `notify_debounce_ms` | the bus's | How messages sent in a handler's transaction are announced. |
+| `notify_mode` | the bus's | How messages sent in a handler's transaction are announced. |
 | `registration_ttl_seconds` | 60 | How long the host trusts its copy of its registrations' flags without a change notification. |
 | `subprocess_pool_size` | one per queue | Worker processes for sub-process handlers. |
 | `max_tasks_per_child`, `subprocess_max_rss_mb` | 100, `None` | Recycle a worker after this many messages, or when its resident memory passes the limit. |
@@ -165,7 +165,7 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 | `pool_acquire_timeout_seconds` | 30 | Wait for a pool connection before raising `PoolAcquireTimeout`. |
 | `metrics_sample_interval_seconds` | `None` | Report queue depth and oldest-message age to the metrics hooks this often; off by default. |
 
-`Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"debounced"`, `"off"`), `notify_debounce_ms`, `registration_ttl_seconds` and (`from_connection_string` only) `watch_registrations`.
+`Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"off"`), `registration_ttl_seconds` and (`from_connection_string` only) `watch_registrations`.
 
 Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60), so a registration change reaches them within that time. `watch_registrations=True` makes the bus also `LISTEN` on `pgbus_registration_changed`, on one more connection, and drop its cache as soon as a change is announced. Turn it on when a producer must stop sending to an unregistered type, or honour a changed `prevent_duplication`, at once rather than within the TTL; leave it off for short-lived producers, behind PgBouncer's transaction mode, or when a lower TTL is good enough. Hosts always listen for registration changes on their own LISTEN connection.
 
