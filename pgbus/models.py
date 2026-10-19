@@ -89,6 +89,12 @@ class HostSettings(BaseSettings):
     max_tasks_per_child: int = Field(default=100, ge=1)
     subprocess_max_rss_mb: float | None = Field(default=None, gt=0)
     subprocess_start_method: Literal["spawn", "forkserver", "fork"] = "spawn"
+    # Dotted paths (module.function) of the process pool's lifecycle hooks: the initializer runs once in each worker
+    # process after it starts and its return value is context.state for the handlers in that worker; the finalizer
+    # gets that value before the worker exits normally. See pgbus.process_pool. Host(subprocess_initializer=...,
+    # subprocess_finalizer=...) callables take precedence.
+    subprocess_initializer: str | None = None
+    subprocess_finalizer: str | None = None
     # How long the host trusts its copy of its registrations' flags (is_active, keep_log, retry policy) when no
     # pgbus_registration_changed notification arrives.
     registration_ttl_seconds: float = Field(default=60, ge=0)

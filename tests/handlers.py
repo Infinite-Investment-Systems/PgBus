@@ -167,3 +167,31 @@ async def forward_then_fail_handler(context: HandlerContext, message: Message) -
     CALLS[message.queue_name].append(message.payload)
     await context.send(queue_name=message.payload, message_type="msg", payload="0.1")
     raise ValueError("forward_then_fail_handler fails after sending")
+
+
+# Process pool lifecycle hooks. The child inherits the environment, so the tests pass a file path through it.
+HOOK_FILE_ENV = "PGBUS_TEST_HOOK_FILE"
+
+
+def hook_initializer() -> dict:
+    _touch(os.environ[HOOK_FILE_ENV], f"init {os.getpid()}")
+    return {"pid": os.getpid(), "token": "from-initializer"}
+
+
+async def async_hook_initializer() -> dict:
+    await asyncio.sleep(0)
+    return {"pid": os.getpid(), "token": "from-async-initializer"}
+
+
+def hook_finalizer(state) -> None:
+    _touch(os.environ[HOOK_FILE_ENV], f"final {state['pid'] if state else None}")
+
+
+def failing_initializer() -> None:
+    raise RuntimeError("the container could not be built")
+
+
+async def sub_state_handler(context: HandlerContext, message: Message) -> None:
+    """Appends the worker's pid and context.state's token to the file named by the payload."""
+    state = context.state or {}
+    _touch(message.payload, f"{os.getpid()} {state.get('token')}")

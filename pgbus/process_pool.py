@@ -9,6 +9,14 @@ own. A worker that exceeds its time limit, or whose handler crashes it, is kille
 Workers are started with the "spawn" method by default (the only one on Windows, the default on macOS): the
 child imports the handler's module, and the application's main module must be import-safe, with its entry
 point guarded by `if __name__ == "__main__":`.
+
+Lifecycle hooks: `initializer()` runs once in each worker right after it starts (pool and fresh workers alike);
+its return value (awaited first if it is awaitable) becomes `context.state` for every handler that runs in that
+worker. `finalizer(state)` runs with that value before the worker exits normally: recycled after
+max_tasks_per_child or max_rss_mb, after its one "fresh" message, or when the pool closes. A killed worker (time
+limit, lost lease, host stop while busy, crash) runs nothing. Each worker keeps one event loop for its lifetime,
+so asynchronous resources the initializer creates (a connection pool, an HTTP client) work in every handler.
+Both hooks must be module-level functions, importable in the child.
 """
 
 from __future__ import annotations
@@ -16,6 +24,7 @@ from __future__ import annotations
 import asyncio
 import concurrent.futures
 import dataclasses
+import inspect
 import logging
 import logging.handlers
 import multiprocessing
@@ -34,6 +43,8 @@ from pgbus.metrics import Metrics, NullMetrics, emit
 logger = logging.getLogger(__name__)
 
 _JOIN_SECONDS = 5
+# How long a worker that was asked to exit may take, finalizer included, before it is killed.
+_EXIT_SECONDS = 30
 
 
 @dataclasses.dataclass(frozen=True)
@@ -47,7 +58,7 @@ class SubProcessResult:
     traceback: str | None = None
     pid: int = 0
     recycle: bool = False  # the worker exits after this task
-    recycle_reason: str | None = None  # "max_tasks" or "rss" when recycle is set
+    recycle_reason: str | None = None  # "max_tasks", "rss" or "initializer_failed" when recycle is set
 
 
 class _PipeEnd(Protocol):
@@ -81,7 +92,22 @@ class ProcessPool:
         max_rss_mb: float | None = None,
         start_method: str | None = "spawn",
         metrics: Metrics | None = None,
+        initializer: Callable[[], Any] | None = None,
+        finalizer: Callable[[Any], None] | None = None,
     ):
+        """
+        Args:
+            size: Most workers running pool tasks at once.
+            max_tasks_per_child: A worker is replaced after this many tasks.
+            max_rss_mb: A worker whose resident memory is above this after a task is replaced.
+            start_method: The multiprocessing start method of the workers.
+            metrics: Instrumentation hooks; process_pool_worker_recycled is reported here.
+            initializer: Called once in each worker after it starts; its return value (awaited if awaitable) is
+                every handler's context.state in that worker. If it raises, the worker reports the failure as the
+                result of its first task and exits; the next task starts a new worker, which tries again.
+            finalizer: Called with the initializer's value (None without an initializer) before a worker exits
+                normally; it may return an awaitable. Not called when the worker is killed.
+        """
         if size < 1:
             raise ValueError("size must be at least 1")
         if max_tasks_per_child < 1:
@@ -102,6 +128,8 @@ class ProcessPool:
         self._log_queue = self._mp.Queue()
         self._log_listener = logging.handlers.QueueListener(self._log_queue, _ToParentLoggers())
         self._log_listener.start()
+        self.initializer = initializer
+        self.finalizer = finalizer
         self._closed = False
         self._spawned = 0
 
@@ -171,7 +199,15 @@ class ProcessPool:
         # BaseContext, what get_context() is typed to return, declares no Process; every concrete context has one.
         process = self._mp.Process(  # type: ignore[attr-defined]
             target=_worker_main,
-            args=(child_end, self._log_queue, logging.getLogger().getEffectiveLevel(), max_tasks, self.max_rss_mb),
+            args=(
+                child_end,
+                self._log_queue,
+                logging.getLogger().getEffectiveLevel(),
+                max_tasks,
+                self.max_rss_mb,
+                self.initializer,
+                self.finalizer,
+            ),
             name=f"pgbus-worker-{self._spawned}",
             daemon=True,
         )
@@ -188,7 +224,7 @@ class ProcessPool:
                 worker.conn.send(None)
             except (OSError, ValueError):
                 pass
-            await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
+            await loop.run_in_executor(self._threads, worker.process.join, _EXIT_SECONDS)
             if worker.process.is_alive():
                 worker.process.kill()
                 await loop.run_in_executor(self._threads, worker.process.join, _JOIN_SECONDS)
@@ -249,6 +285,8 @@ def _worker_main(
     log_level: int,
     max_tasks: int,
     max_rss_mb: float | None,
+    initializer: Callable[[], Any] | None = None,
+    finalizer: Callable[[Any], None] | None = None,
 ) -> None:
     root = logging.getLogger()
     to_parent = logging.handlers.QueueHandler(log_queue)
@@ -258,6 +296,36 @@ def _worker_main(
     root.setLevel(log_level)
     if sys.platform == "win32":
         asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+    # One loop for the worker's lifetime, so what the initializer creates on it serves every handler.
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    state: Any = None
+    init_failure: SubProcessResult | None = None
+    if initializer is not None:
+        try:
+            state = _call_hook(loop, initializer)
+        except Exception as ex:
+            init_failure = _failure(ex, f"The sub-process initializer {_name(initializer)} failed")
+    try:
+        _serve(conn, loop, state, init_failure, max_tasks, max_rss_mb)
+    finally:
+        if finalizer is not None and init_failure is None:
+            try:
+                _call_hook(loop, finalizer, state)
+            except Exception:
+                logger.warning("The sub-process finalizer %s failed", _name(finalizer), exc_info=True)
+        _close_loop(loop)
+
+
+def _serve(
+    conn: _PipeEnd,
+    loop: asyncio.AbstractEventLoop,
+    state: Any,
+    init_failure: SubProcessResult | None,
+    max_tasks: int,
+    max_rss_mb: float | None,
+) -> None:
+    """Run tasks from the parent until told to stop, the task limit or the RSS limit is reached, or it goes away."""
     tasks = 0
     while True:
         try:
@@ -270,10 +338,16 @@ def _worker_main(
             continue
         if task is None:
             return
+        if init_failure is not None:
+            # Without its state no handler can run here: fail this task and exit, so the next one gets a new worker.
+            conn.send(dataclasses.replace(init_failure, recycle=True, recycle_reason="initializer_failed"))
+            return
         handler, context, message = task
+        if hasattr(context, "state"):
+            context.state = state
         token = log_context.bind_message(message)
         try:
-            asyncio.run(handler(context, message))
+            loop.run_until_complete(handler(context, message))
             result = SubProcessResult(success=True)
         except Exception as ex:
             result = _failure(ex)
@@ -286,13 +360,44 @@ def _worker_main(
             return
 
 
-def _failure(ex: Exception) -> SubProcessResult:
+def _call_hook(loop: asyncio.AbstractEventLoop, hook: Callable[..., Any], *args: Any) -> Any:
+    result = hook(*args)
+    if inspect.isawaitable(result):
+        result = loop.run_until_complete(_await(result))
+    return result
+
+
+async def _await(awaitable: Any) -> Any:
+    return await awaitable
+
+
+def _close_loop(loop: asyncio.AbstractEventLoop) -> None:
+    """Cancel what handlers left running and close the loop, as asyncio.run() does."""
+    try:
+        pending = asyncio.all_tasks(loop)
+        for task in pending:
+            task.cancel()
+        if pending:
+            loop.run_until_complete(asyncio.gather(*pending, return_exceptions=True))
+        loop.run_until_complete(loop.shutdown_asyncgens())
+    except Exception:
+        logger.debug("Could not shut the worker's event loop down cleanly", exc_info=True)
+    finally:
+        loop.close()
+
+
+def _name(fn: Callable[..., Any]) -> str:
+    return f"{getattr(fn, '__module__', '?')}.{getattr(fn, '__qualname__', repr(fn))}"
+
+
+def _failure(ex: Exception, context: str | None = None) -> SubProcessResult:
+    trace = traceback.format_exc()
     return SubProcessResult(
         success=False,
-        no_retry=isinstance(ex, NoRetry),
+        no_retry=isinstance(ex, NoRetry) and context is None,
         exception_type=type(ex).__qualname__,
-        message=str(ex),
-        traceback=traceback.format_exc(),
+        message=f"{context}: {ex}" if context else str(ex),
+        traceback=f"{context}:\n{trace}" if context else trace,
         pid=os.getpid(),
     )
 

@@ -9,7 +9,7 @@ import signal
 import sys
 import time
 import traceback
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from types import TracebackType
 from typing import Any
 
@@ -23,7 +23,7 @@ from pgbus.exceptions import HandlerTimeout, NoRetry
 from pgbus.metrics import Metrics, emit
 from pgbus.models import HostSettings, Message, Registration
 from pgbus.process_pool import ProcessPool
-from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy
+from pgbus.registry import Handler, HandlerRegistration, Registry, RetryPolicy, resolve_subprocess_hook
 
 if sys.version_info < (3, 11):
     from async_timeout import timeout as _timeout
@@ -78,6 +78,8 @@ class Host:
         state: Any | None = None,
         logger: logging.Logger | None = None,
         metrics: Metrics | None = None,
+        subprocess_initializer: Callable[[], Any] | None = None,
+        subprocess_finalizer: Callable[[Any], None] | None = None,
     ):
         """
         Args:
@@ -89,6 +91,9 @@ class Host:
             state: Any object, handed to in-process handlers as context.state.
             logger: Logger for the host; the "pgbus.host" logger when omitted.
             metrics: Instrumentation hooks (see pgbus.metrics); the bus's metrics when omitted.
+            subprocess_initializer, subprocess_finalizer: Lifecycle hooks of the sub-process worker pool (see
+                pgbus.process_pool); module-level functions. They take precedence over the dotted paths in
+                HostSettings.subprocess_initializer and subprocess_finalizer.
         """
         self._connection_string = dsn
         self._logger = logger or logging.getLogger(__name__)
@@ -119,6 +124,8 @@ class Host:
         self._flags_loaded_at: float | None = None
         self._queues: list[str] = []
         self._process_pool: ProcessPool | None = None  # started on the first sub-process message
+        self._subprocess_initializer: Callable[[], Any] | None = subprocess_initializer
+        self._subprocess_finalizer: Callable[[Any], None] | None = subprocess_finalizer
         self._listener_task: asyncio.Task[None] | None = None
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
@@ -319,6 +326,7 @@ class Host:
         is written to pgbus.registration first.
         """
         self.registry.validate()
+        self._resolve_subprocess_hooks()
         if self.registry.loaded_from_database:
             self._logger.warning(
                 "The handlers of this host were loaded from pgbus.registration.handler_name "
@@ -407,6 +415,15 @@ class Host:
                 f"Enlarge the pool or lower max_workers_per_queue."
             )
 
+    def _resolve_subprocess_hooks(self) -> None:
+        """Check the pool hooks and turn the settings' dotted paths into functions (callables passed to Host win)."""
+        initializer = self._subprocess_initializer or self._setting.subprocess_initializer
+        finalizer = self._subprocess_finalizer or self._setting.subprocess_finalizer
+        if initializer is not None:
+            self._subprocess_initializer = resolve_subprocess_hook(initializer, "subprocess_initializer")
+        if finalizer is not None:
+            self._subprocess_finalizer = resolve_subprocess_hook(finalizer, "subprocess_finalizer")
+
     def _pool(self) -> ProcessPool:
         if self._process_pool is None:
             s = self._setting
@@ -416,6 +433,8 @@ class Host:
                 max_rss_mb=s.subprocess_max_rss_mb,
                 start_method=s.subprocess_start_method,
                 metrics=self._metrics,
+                initializer=self._subprocess_initializer,
+                finalizer=self._subprocess_finalizer,
             )
         return self._process_pool
 

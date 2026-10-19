@@ -75,8 +75,8 @@ class Metrics:
         """A worker task for `queue` ended."""
 
     def process_pool_worker_recycled(self, reason: str) -> None:
-        """A sub-process worker was replaced: "max_tasks", "rss", "crashed" (died without reporting) or
-        "killed" (timed out or cancelled)."""
+        """A sub-process worker was replaced: "max_tasks", "rss", "crashed" (died without reporting),
+        "killed" (timed out or cancelled) or "initializer_failed" (its process pool initializer raised)."""
 
     def queue_depth(self, queue: str, depth: int) -> None:
         """Gauge from the host's sampler: messages due in `queue` (see Bus.queue_depth)."""

@@ -26,7 +26,8 @@ class HandlerContext:
             message: writes made through it commit or roll back together with the message. None in leased
             mode and in a sub-process, where no transaction is held while the handler runs.
         state: The object passed to Host(state=...), for sharing application objects with in-process
-            handlers (None in a sub-process).
+            handlers. In a sub-process, the value the process pool's initializer returned in that worker
+            (HostSettings.subprocess_initializer), or None without one.
 
     send(), publish() and defer() go through the worker's own connection whenever there is one, so a handler
     never needs a second pool connection (which can deadlock a fully used pool). In transactional mode the

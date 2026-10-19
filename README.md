@@ -158,7 +158,7 @@ A row whose `handler_name` is NULL, outside `allowed_modules`, not importable or
 ## Execution modes
 - **Transactional** (default in-process): the handler runs inside the worker's transaction, in a savepoint. Use `context.connection` for writes that must commit with the message, and `context.send/publish/defer/schedule` for follow-up messages. A failed attempt's writes are rolled back, and the message is rescheduled in the same short transaction. Never `COMMIT` or `ROLLBACK` on `context.connection`.
 - **Leased**: the message is claimed with a lease (`locked_until`), the handler runs with no transaction open while the lease is renewed, and a second short transaction deletes, reschedules or dead-letters it. If the host dies the lease expires and the message becomes visible again; a message whose leases keep expiring is dead-lettered after `max_attempts`. Use it for long handlers. `context.connection` is `None`.
-- **Sub-process** handlers (`isolation="pool"` or `"fresh"`) always run leased, get no bus, connection or state, and must be module-level functions. Workers are started with `spawn`, so the application's main module must be import-safe (`if __name__ == "__main__":`).
+- **Sub-process** handlers (`isolation="pool"` or `"fresh"`) always run leased, get no bus or connection, and must be module-level functions. Their `context.state` is what the pool's initializer returned in that worker process (`HostSettings.subprocess_initializer`), so a worker builds its application objects once rather than per message. Workers are started with `spawn`, so the application's main module must be import-safe (`if __name__ == "__main__":`).
 
 What each mode guarantees is spelled out in [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md).
 
@@ -179,6 +179,7 @@ Raise `NoRetry` to dead-letter a message without further attempts (also from a s
 | `subprocess_pool_size` | one per queue | Worker processes for sub-process handlers. |
 | `max_tasks_per_child`, `subprocess_max_rss_mb` | 100, `None` | Recycle a worker after this many messages, or when its resident memory passes the limit. |
 | `subprocess_start_method` | `"spawn"` | `multiprocessing` start method of the workers. |
+| `subprocess_initializer`, `subprocess_finalizer` | `None` | Dotted paths of the worker processes' lifecycle hooks: the initializer runs once per worker and its return value is `context.state` for the handlers in it; the finalizer gets that value before the worker exits. `Host(subprocess_initializer=..., subprocess_finalizer=...)` takes functions instead. |
 | `pool_acquire_timeout_seconds` | 30 | Wait for a pool connection before raising `PoolAcquireTimeout`. |
 | `metrics_sample_interval_seconds` | `None` | Report queue depth and oldest-message age to the metrics hooks this often; off by default. |
 

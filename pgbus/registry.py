@@ -370,13 +370,39 @@ def handler_name(handler: Handler) -> str:
     return f"{handler.__module__}.{handler.__qualname__}"[:255]
 
 
-def _check_importable(handler: Handler) -> None:
+def _check_importable(handler: Callable[..., Any], what: str = "Sub-process handler") -> None:
     # The child process finds the handler by module and qualified name (pickle), so it must be reachable there.
     target: object = sys.modules.get(handler.__module__)
     for part in handler.__qualname__.split("."):
         target = getattr(target, part, None)
     if target is not handler:
         raise TypeError(
-            f"Sub-process handler {handler.__qualname__} must be a module-level function, "
+            f"{what} {handler.__qualname__} must be a module-level function, "
             f"importable as {handler.__module__}.{handler.__qualname__}"
         )
+
+
+def resolve_subprocess_hook(hook: str | Callable[..., Any], what: str) -> Callable[..., Any]:
+    """A process pool hook given as a callable or a dotted path (module.function), checked like sub-process
+    handlers: a module-level function the worker process can import."""
+    if isinstance(hook, str):
+        parts = hook.strip().split(".")
+        target: object = None
+        for i in range(len(parts) - 1, 0, -1):
+            module_name = ".".join(parts[:i])
+            try:
+                target = importlib.import_module(module_name)
+            except ModuleNotFoundError as ex:
+                if ex.name is not None and (module_name == ex.name or module_name.startswith(ex.name + ".")):
+                    continue
+                raise
+            for attr in parts[i:]:
+                target = getattr(target, attr, None)
+            break
+        if not callable(target):
+            raise ValueError(f"{what} {hook!r} does not name a function (module.function)")
+        hook = target
+    if not callable(hook):
+        raise TypeError(f"{what} must be a callable or a dotted path, not {hook!r}")
+    _check_importable(hook, what)
+    return hook
