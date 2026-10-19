@@ -70,16 +70,20 @@ async def test_lost_lease_kills_the_subprocess(bus, db, prefix, tmp_path, caplog
     metrics = InMemoryMetrics()
     settings = HostSettings(subprocess_pool_size=1, max_attempts=3)
 
-    async def renewal_fails(*args):
-        raise OSError("the database is unreachable")
-
     async with running_host(bus, db, [queue], settings, polling=False) as host:
+        renew = host._renew_lease
+
+        async def first_claim_cannot_renew(message, token, *args):
+            if token == 1:
+                raise OSError("the database is unreachable")
+            return await renew(message, token, *args)
+
         host._metrics = metrics  # the process pool is created later, on the first message, with these too
-        host._renew_lease = renewal_fails
+        host._renew_lease = first_claim_cannot_renew
         await bus.send(queue, "msg", payload=str(ticks))
         assert await wait_until(lambda: _exists(ticks), timeout=30)
-        # Every renewal fails, so the first attempt is aborted once its lease runs out. The message then becomes
-        # available again and its second attempt finishes within one lease.
+        # The first claim's renewals fail, so its attempt is aborted once its lease runs out. The message then
+        # becomes available again and its second attempt finishes.
         assert await wait_until(lambda: count(db, "message_log", queue, expected=1), timeout=30)
         await asyncio.sleep(0.5)
 
