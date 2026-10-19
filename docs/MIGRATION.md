@@ -104,3 +104,22 @@ Behaviour changes to be aware of:
 - `send` returns `False` for a duplicate (or raises `DuplicateMessage` with `raise_on_duplicate=True`); `publish` returns the number of queues reached.
 
 Handlers no longer need type annotations; they are called as `handler(context, message)`. Sub-process handlers must be module-level functions (they are pickled by reference).
+
+### Migrating from table-driven dispatch
+
+1.0 registers handlers in code and the table holds routing metadata only. A deployment with many registrations whose rows named the code to run (`handler_function`) can move in two steps:
+
+1. Migrate the schema (the column becomes `handler_name`, values kept) and build each host's registry from the table with the allowlist-gated loader:
+
+   ```python
+   async with bus.connection() as conn:
+       registry = await Registry.from_database(
+           conn, allowed_modules=["src.consumer.handler"], handler_attr="run", queues=["etl"]
+       )
+   ```
+
+   `handler_attr=None` (the default) reads `handler_name` as the handler's own dotted name (`module.qualname`); `handler_attr="run"` reads it as a module (or object) whose `run` attribute is the handler. Rows with `run_as_subprocess` get `isolation="fresh"`, a new process per message as 0.x did, unless you pass `isolation="pool"`; `execution_mode` and `lease_seconds` can be passed as well. The other options (topic, duplicate prevention, log, retry columns, description) come from the row. A row that cannot be loaded (NULL, outside the allowlist, not importable, not an async function, or defined outside the allowed modules) raises `HandlerLoadError` naming the row, so a bad row stops the host at startup rather than dead-lettering its messages later.
+
+2. Write the registry in code (`@registry.handler(...)`) and drop the loader. From then on hosts write `handler_name` themselves, for operators only.
+
+**Trust:** with this loader, anyone who can write `pgbus.registration.handler_name` can make your hosts run any coroutine function defined in the allowed modules. Keep `allowed_modules` as narrow as your handler packages, restrict write access to `pgbus.registration`, and treat the loader as a migration step: once the registry is in code, drop it. Every `Host.start()` with such a registry logs a warning that says so.

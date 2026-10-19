@@ -138,6 +138,23 @@ await bus.flush_notifications(conn)   # forgetting it costs latency only: hosts 
 
 The routing metadata is written to `pgbus.registration` when the host starts (`await host.sync_registrations()` does it earlier). The table records each handler's dotted name in `handler_name`, for operators, but never decides which code runs: nobody with write access to it can make a host run anything.
 
+### Migrating from table-driven dispatch
+PgBus 0.x read the handler's dotted name from `pgbus.registration.handler_function` and imported it. The migration renames that column `handler_name` and keeps its values, and `Registry.from_database()` can build a registry from them, so an existing deployment can move to 1.0 before it writes its registry in code:
+
+```python
+async with bus.connection() as conn:
+    registry = await Registry.from_database(
+        conn,
+        allowed_modules=["myapp.handlers"],   # import only from these modules (prefix match at a dot)
+        handler_attr="run",                   # handler_name names a module; its `run` coroutine is the handler
+        queues=["etl", "reports"],            # only these queues' rows (the table may be shared)
+        isolation="fresh",                    # for run_as_subprocess rows; the default; or "pool"
+    )
+host = Host(bus, dsn, settings, registry=registry)
+```
+
+A row whose `handler_name` is NULL, outside `allowed_modules`, not importable or not an async function raises `HandlerLoadError` naming the row. **Trust:** with this loader, anyone who can write `pgbus.registration.handler_name` can make your hosts run any coroutine function defined in the allowed modules. Keep `allowed_modules` as narrow as your handler packages, restrict write access to `pgbus.registration`, and treat the loader as a migration step: once the registry is in code, drop it. Every `Host.start()` with such a registry logs a warning that says so.
+
 ## Execution modes
 - **Transactional** (default in-process): the handler runs inside the worker's transaction, in a savepoint. Use `context.connection` for writes that must commit with the message, and `context.send/publish/defer/schedule` for follow-up messages. A failed attempt's writes are rolled back, and the message is rescheduled in the same short transaction. Never `COMMIT` or `ROLLBACK` on `context.connection`.
 - **Leased**: the message is claimed with a lease (`locked_until`), the handler runs with no transaction open while the lease is renewed, and a second short transaction deletes, reschedules or dead-letters it. If the host dies the lease expires and the message becomes visible again; a message whose leases keep expiring is dead-lettered after `max_attempts`. Use it for long handlers. `context.connection` is `None`.

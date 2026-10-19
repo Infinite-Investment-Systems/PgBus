@@ -319,6 +319,13 @@ class Host:
         is written to pgbus.registration first.
         """
         self.registry.validate()
+        if self.registry.loaded_from_database:
+            self._logger.warning(
+                "The handlers of this host were loaded from pgbus.registration.handler_name "
+                "(Registry.from_database): anyone who can write that column can make this host run any coroutine "
+                "in %s. Register handlers in code once the migration is done.",
+                ", ".join(self.registry.allowed_modules),
+            )
         async with self._pool_connection() as conn:
             await self._bus.check_schema(conn)
         await self.sync_registrations()

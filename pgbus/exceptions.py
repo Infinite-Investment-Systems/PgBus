@@ -32,6 +32,16 @@ class DuplicateMessage(PgBusError):
         super().__init__(f"A message with the same payload is already queued for {message_type}@{queue_name}")
 
 
+class HandlerLoadError(PgBusError):
+    """Registry.from_database() could not use the handler_name of a pgbus.registration row."""
+
+    def __init__(self, queue_name: str, message_type: str, handler_name: str | None, reason: str):
+        self.queue_name = queue_name
+        self.message_type = message_type
+        self.handler_name = handler_name
+        super().__init__(f"Registration {message_type}@{queue_name} (handler_name {handler_name!r}): {reason}")
+
+
 class HandlerTimeout(PgBusError, TimeoutError):
     """A handler attempt exceeded its time limit (HostSettings.handler_timeout_seconds)."""
 

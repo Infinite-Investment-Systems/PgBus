@@ -6,6 +6,7 @@ from pgbus.bus import Bus
 from pgbus.context import HandlerContext
 from pgbus.exceptions import (
     DuplicateMessage,
+    HandlerLoadError,
     HandlerTimeout,
     NoRetry,
     PgBusError,
@@ -37,6 +38,7 @@ __all__ = [
     "PgBusError",
     "RegistrationNotFound",
     "DuplicateMessage",
+    "HandlerLoadError",
     "HandlerTimeout",
     "PoolAcquireTimeout",
     "SchemaVersionMismatch",

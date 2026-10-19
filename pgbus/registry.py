@@ -1,20 +1,26 @@
 """The code-side handler registry.
 
 Handlers live in the host process, never in the database: pgbus.registration only stores routing metadata
-(queue, message type, topic, flags, retry policy), so nobody with write access to that table can make a host
-run arbitrary code.
+(queue, message type, topic, flags, retry policy) and, for operators, each handler's dotted name, so nobody with
+write access to that table can make a host run arbitrary code. Registry.from_database() is the one, opt-in,
+exception, for deployments migrating from table-driven dispatch.
 """
 
 from __future__ import annotations
 
 import dataclasses
+import importlib
 import inspect
 import sys
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Sequence
 from typing import Any, Literal
 
+import asyncpg
+
+from pgbus import schema
 from pgbus.bus import REGISTRATION_CHANNEL
 from pgbus.context import HandlerContext
+from pgbus.exceptions import HandlerLoadError
 from pgbus.models import HostSettings, Message, Registration
 
 Handler = Callable[[HandlerContext, Message], Awaitable[None]]
@@ -106,6 +112,88 @@ class Registry:
 
     def __init__(self) -> None:
         self._entries: dict[tuple[str, str], HandlerRegistration] = {}
+        # Set by from_database(): the handlers were chosen by pgbus.registration.handler_name, within these modules.
+        self.loaded_from_database = False
+        self.allowed_modules: tuple[str, ...] = ()
+
+    @classmethod
+    async def from_database(
+        cls,
+        conn: asyncpg.connection.Connection,
+        *,
+        allowed_modules: Sequence[str],
+        handler_attr: str | None = None,
+        queues: Sequence[str] | None = None,
+        **defaults: Any,
+    ) -> Registry:
+        """Build a registry from the rows of pgbus.registration, importing each row's handler_name.
+
+        For deployments migrating from table-driven dispatch, where the table named the code to run. Trust: with
+        this loader, anyone who can write pgbus.registration.handler_name can make the host run any coroutine
+        function inside `allowed_modules`. Prefer registering handlers in code; Host.start() logs a warning when
+        its registry was built this way.
+
+        Args:
+            conn: A connection to the database, at the current schema version.
+            allowed_modules: Module names. A handler_name is imported only from a module equal to one of them or
+                inside one (prefix followed by a dot), and the function it names must be defined there.
+            handler_attr: When set, handler_name names a module (or another object) and the handler is its
+                attribute of this name, for example "run" for handler modules that each expose `async def run`.
+                When None, handler_name is the handler's own dotted name (module.qualname).
+            queues: Load only the rows of these queues (default: every row), e.g. when several services share
+                one table.
+            **defaults: isolation, execution_mode or lease_seconds for the registrations. Rows with
+                run_as_subprocess get isolation "fresh" (a new process per message, as table-driven sub-process
+                dispatch did) unless `isolation` says otherwise, e.g. isolation="pool"; rows without it run
+                in-process whatever `isolation` says.
+
+        Raises HandlerLoadError, naming the row, for a NULL handler_name, one outside `allowed_modules`, one that
+        cannot be imported, or one that is not an async function.
+        """
+        unknown = set(defaults) - {"isolation", "execution_mode", "lease_seconds"}
+        if unknown:
+            raise TypeError(
+                f"from_database() takes isolation, execution_mode and lease_seconds as defaults, not "
+                f"{', '.join(sorted(unknown))}; the other options come from the table"
+            )
+        allowed = tuple(m.strip() for m in allowed_modules if m and m.strip())
+        if not allowed:
+            raise ValueError("allowed_modules must name at least one module")
+        subprocess_isolation = defaults.pop("isolation", "fresh")
+        if subprocess_isolation not in ("pool", "fresh"):
+            raise ValueError(
+                f'isolation for run_as_subprocess rows must be "pool" or "fresh", not {subprocess_isolation!r}'
+            )
+
+        await schema.check(conn)
+        rows = await conn.fetch(
+            """SELECT queue_name, message_type, topic_name, description, run_as_subprocess, prevent_duplication,
+                      keep_log, max_attempts, backoff_base_seconds, backoff_factor, max_backoff_seconds, handler_name
+               FROM pgbus.registration
+               WHERE $1::text[] IS NULL OR queue_name = ANY($1::text[])
+               ORDER BY queue_name, message_type""",
+            list(queues) if queues is not None else None,
+        )
+        registry = cls()
+        registry.loaded_from_database = True
+        registry.allowed_modules = allowed
+        for row in rows:
+            handler = _load_handler(row, allowed, handler_attr)
+            registry.register(
+                row["queue_name"],
+                row["message_type"],
+                handler,
+                topic_name=row["topic_name"],
+                prevent_duplication=row["prevent_duplication"],
+                keep_log=row["keep_log"],
+                retry_policy=RetryPolicy(
+                    row["max_attempts"], row["backoff_base_seconds"], row["backoff_factor"], row["max_backoff_seconds"]
+                ),
+                isolation=subprocess_isolation if row["run_as_subprocess"] else "inproc",
+                description=row["description"],
+                **defaults,
+            )
+        return registry
 
     def register(
         self,
@@ -221,6 +309,60 @@ class Registry:
         for entry in self:
             if entry.run_as_subprocess:
                 _check_importable(entry.handler)
+
+
+def _in_modules(module: str, allowed: tuple[str, ...]) -> bool:
+    return any(module == m or module.startswith(m + ".") for m in allowed)
+
+
+def _load_handler(row: Any, allowed: tuple[str, ...], handler_attr: str | None) -> Handler:
+    """Import the handler a pgbus.registration row names, within the allowed modules (see from_database)."""
+    name: str | None = row["handler_name"]
+
+    def fail(reason: str) -> HandlerLoadError:
+        return HandlerLoadError(row["queue_name"], row["message_type"], name, reason)
+
+    if not name or not name.strip():
+        raise fail("handler_name is NULL or empty, so there is nothing to load")
+    name = name.strip()
+    if not _in_modules(name, allowed):
+        raise fail(f"outside the allowed modules {list(allowed)}")
+    # Find the longest importable module prefix inside the allowlist; the rest is an attribute path.
+    parts = name.split(".")
+    target: object = None
+    for i in range(len(parts), 0, -1):
+        module_name = ".".join(parts[:i])
+        if not _in_modules(module_name, allowed):
+            break  # never import a module outside the allowlist (its parent packages aside)
+        try:
+            target = importlib.import_module(module_name)
+        except ModuleNotFoundError as ex:
+            if ex.name is not None and (module_name == ex.name or module_name.startswith(ex.name + ".")):
+                continue  # this prefix is not a module: try a shorter one
+            raise fail(f"importing {module_name} failed: {ex!r}") from ex
+        except Exception as ex:
+            raise fail(f"importing {module_name} failed: {ex!r}") from ex
+        for attr in parts[i:]:
+            target = getattr(target, attr, None)
+            if target is None:
+                raise fail(f"{module_name} has no attribute {'.'.join(parts[i:])}")
+        break
+    else:
+        raise fail("no module of that name can be imported")
+    if target is None:
+        raise fail("no module of that name inside the allowed modules can be imported")
+    if handler_attr is not None:
+        handler = getattr(target, handler_attr, None)
+        if handler is None:
+            raise fail(f"it has no attribute {handler_attr!r}")
+        target = handler
+    if not inspect.iscoroutinefunction(target):
+        raise fail(f"{target!r} is not an async function")
+    module = getattr(target, "__module__", None) or ""
+    if not _in_modules(module, allowed):
+        raise fail(f"the function is defined in {module}, outside the allowed modules {list(allowed)}")
+    handler_fn: Handler = target
+    return handler_fn
 
 
 def handler_name(handler: Handler) -> str:
