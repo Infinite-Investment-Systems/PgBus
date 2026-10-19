@@ -243,6 +243,8 @@ class PrometheusMetrics(Metrics):
         self, registry: Any = None, namespace: str = "pgbus", duration_buckets: tuple[float, ...] | None = None
     ):
         prom = _require("prometheus_client", "prometheus")
+        # The collector registry these metrics live in (None: prometheus_client's default REGISTRY).
+        self.registry = registry
         kw: dict[str, Any] = {"namespace": namespace}
         if registry is not None:
             kw["registry"] = registry

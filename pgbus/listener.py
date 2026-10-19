@@ -1,6 +1,7 @@
 # This module is derived from asyncpg-listen (https://github.com/anna-money/asyncpg-listen),
 # modified for PgBus (bounded per-channel concurrency, jittered reconnect backoff, notifications collapsed on
-# arrival under ListenPolicy.LAST, a readiness event, and a synthetic notification after every reconnect).
+# arrival under ListenPolicy.LAST, a readiness event cleared while disconnected, and a synthetic notification
+# after every reconnect).
 #
 # MIT License
 #
@@ -222,6 +223,8 @@ class NotificationListener:
                         await asyncio.sleep(check_interval)
                         await connection.execute("SELECT 1")
                 finally:
+                    if ready is not None:
+                        ready.clear()  # not listening until the next connection is up
                     await asyncio.shield(connection.close())
             except Exception:
                 # Retry forever: giving up would take the whole host down during a failover or maintenance window.

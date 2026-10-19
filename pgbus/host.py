@@ -129,12 +129,39 @@ class Host:
         self._subprocess_initializer: Callable[[], Any] | None = subprocess_initializer
         self._subprocess_finalizer: Callable[[Any], None] | None = subprocess_finalizer
         self._listener_task: asyncio.Task[None] | None = None
+        self._listening: asyncio.Event | None = None  # set while the LISTEN connection is up
+        self._in_flight = 0  # handler attempts running now
         self._stopping = asyncio.Event()  # set when stop() begins
         self._stopped = asyncio.Event()  # set when stop() has finished draining
 
     @property
     def settings(self) -> HostSettings:
         return self._setting
+
+    @property
+    def listener_alive(self) -> bool:
+        """Whether the listener task exists and has not ended (it reconnects by itself after connection losses)."""
+        return self._listener_task is not None and not self._listener_task.done()
+
+    @property
+    def is_listening(self) -> bool:
+        """Whether the LISTEN connection is established right now."""
+        return self.listener_alive and self._listening is not None and self._listening.is_set()
+
+    @property
+    def stopping(self) -> bool:
+        """Whether stop() has been called."""
+        return self._stopping.is_set()
+
+    @property
+    def in_flight(self) -> int:
+        """Handler attempts running now."""
+        return self._in_flight
+
+    @property
+    def queues(self) -> list[str]:
+        """The queues this host consumes (empty until start() has selected them)."""
+        return list(self._queues)
 
     def register(self, queue_name: str, message_type: str, handler: Handler, **options: Any) -> HandlerRegistration:
         """Register a handler in this host's registry; see Registry.register for the options.
@@ -361,7 +388,7 @@ class Host:
             await self._load_flags(conn)
 
         listener = pgbus_listener.NotificationListener(self.connect_func(queue_list))
-        listening = asyncio.Event()
+        self._listening = listening = asyncio.Event()
         self._listener_task = listener_task = asyncio.create_task(
             listener.run(
                 {
@@ -745,10 +772,12 @@ class Host:
         await self._delete_message(message, conn)
 
     def _handler_started(self, message: Message) -> float:
+        self._in_flight += 1
         self._m("handler_started", message.queue_name, message.message_type, message.attempts)
         return time.perf_counter()
 
     def _handler_finished(self, message: Message, outcome: str, duration: float) -> None:
+        self._in_flight -= 1
         self._m("handler_finished", message.queue_name, message.message_type, outcome, duration, message.attempts)
 
     async def _run_leased(

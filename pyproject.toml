@@ -39,6 +39,7 @@ dependencies = [
 [project.optional-dependencies]
 prometheus = ["prometheus-client>=0.17"]
 opentelemetry = ["opentelemetry-api>=1.20"]
+service = ["starlette>=0.36", "uvicorn>=0.29", "pyyaml>=6.0"]
 dev = [
     "pytest",
     "pytest-asyncio",
@@ -48,6 +49,11 @@ dev = [
     "prometheus-client>=0.17",
     "opentelemetry-api>=1.20",
     "opentelemetry-sdk>=1.20",
+    "starlette>=0.36",
+    "uvicorn>=0.29",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+    "types-PyYAML",
     "ruff>=0.15",
     "mypy>=1.15",
     "types-psutil",
