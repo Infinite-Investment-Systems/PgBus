@@ -4,6 +4,7 @@ import asyncio
 import collections
 import logging
 import os
+import time
 
 from pgbus import HandlerContext, Message, NoRetry
 
@@ -195,3 +196,31 @@ async def sub_state_handler(context: HandlerContext, message: Message) -> None:
     """Appends the worker's pid and context.state's token to the file named by the payload."""
     state = context.state or {}
     _touch(message.payload, f"{os.getpid()} {state.get('token')}")
+
+
+# Lease loss: what happened to each queue's attempts, with event-loop-independent timestamps.
+LEASE_EVENTS: "collections.defaultdict[str, list[tuple[str, float]]]" = collections.defaultdict(list)
+BACKEND_PIDS: "dict[str, int]" = {}
+
+
+async def lease_victim_handler(context: HandlerContext, message: Message) -> None:
+    """Leased: the first attempt records its worker's backend pid and sleeps for a minute; later ones finish."""
+    events = LEASE_EVENTS[message.queue_name]
+    first = not events
+    events.append(("start", time.monotonic()))
+    if first:
+        BACKEND_PIDS[message.queue_name] = context._idle_connection.get_server_pid()
+        try:
+            await asyncio.sleep(60)
+        except asyncio.CancelledError:
+            events.append(("cancelled", time.monotonic()))
+            raise
+    events.append(("done", time.monotonic()))
+
+
+async def sub_tick_first_attempt_handler(context: HandlerContext, message: Message) -> None:
+    """The first attempt ticks for a minute (see sub_tick_handler); later attempts write "retry" and finish."""
+    if message.attempts > 1:
+        _touch(message.payload, "retry")
+        return
+    await sub_tick_handler(context, message)

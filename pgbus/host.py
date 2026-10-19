@@ -65,7 +65,9 @@ class Host:
       (attempts + 1, locked_until = now + lease) and runs the handler with no transaction open, renewing the
       lease meanwhile. A second short transaction deletes, reschedules or dead-letters the message. If the
       host dies, the lease expires and the message becomes visible again; after max_attempts such expiries
-      it is dead-lettered without running.
+      it is dead-lettered without running. If the host cannot renew the lease before it runs out, it aborts
+      the attempt itself (cancels the handler, or kills its process), so it never runs alongside the attempt
+      of the next claim.
     """
 
     def __init__(
@@ -614,6 +616,12 @@ class Host:
                     self._wake_pending[queue_name] = False
                     await self._refresh_flags_if_stale(conn)
                     found = await self._process_next(queue_name, conn)
+                    if conn.is_closed():
+                        # The connection broke (e.g. while a lease could not be renewed): hand over to a new worker
+                        # with a fresh connection instead of failing on this one.
+                        self._wake_pending[queue_name] = True
+                        exited_normally = True
+                        return
                     if not found and not self._wake_pending.get(queue_name, False):
                         exited_normally = True
                         return
@@ -651,7 +659,7 @@ class Host:
 
     async def _pull_and_handle(
         self, queue_name: str, conn: asyncpg.connection.Connection
-    ) -> None | bool | tuple[HandlerRegistration, RetryPolicy, Message]:
+    ) -> None | bool | tuple[HandlerRegistration, RetryPolicy, Message, float]:
         """Inside the worker's transaction: pull one message and handle it (transactional) or claim it (leased).
 
         Returns None when nothing was due, True when the message was settled, or what _run_leased needs.
@@ -685,15 +693,19 @@ class Host:
                 return True
             message.attempts += 1
             log_context.bind_message(message)
-            await conn.execute(
+            claimed_at = asyncio.get_running_loop().time()
+            remaining = await conn.fetchval(
                 """UPDATE pgbus.message
                    SET attempts = $2, locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
-                   WHERE key = $1""",
+                   WHERE key = $1
+                   RETURNING EXTRACT(EPOCH FROM locked_until - STATEMENT_TIMESTAMP())::float8""",
                 message.key,
                 message.attempts,
                 self._lease_seconds(entry),
             )
-            return entry, policy, message
+            # The lease's deadline on the event loop's clock: measured from before the statement was sent, so it
+            # never falls after the database's locked_until, whatever the clock skew between the two.
+            return entry, policy, message, claimed_at + remaining
         message.attempts += 1
         log_context.bind_message(message)
         await self._run_transactional(entry, policy, message, conn)
@@ -740,13 +752,24 @@ class Host:
         self._m("handler_finished", message.queue_name, message.message_type, outcome, duration, message.attempts)
 
     async def _run_leased(
-        self, entry: HandlerRegistration, policy: RetryPolicy, message: Message, conn: asyncpg.connection.Connection
+        self,
+        entry: HandlerRegistration,
+        policy: RetryPolicy,
+        message: Message,
+        deadline: float,
+        conn: asyncpg.connection.Connection,
     ) -> None:
-        """Run the handler with no transaction open, then settle the claimed message in a short transaction."""
+        """Run the handler with no transaction open, then settle the claimed message in a short transaction.
+
+        `deadline` is when the claim's lease runs out, on the event loop's clock. The renewal task extends it; if
+        it passes without a confirmed renewal, the attempt is aborted (the handler cancelled, a sub-process
+        killed) and the message is left alone, since another worker may already own it.
+        """
         token = message.attempts  # identifies our claim: a new claim after expiry increments attempts
         lock = asyncio.Lock()
+        lease = _Lease(deadline)
         renewal = asyncio.create_task(
-            self._renew_lease(message, token, self._lease_seconds(entry), conn, lock),
+            self._keep_lease(message, token, self._lease_seconds(entry), conn, lock, lease),
             name=f"pgbus.host.lease.{message.key}",
         )
         context = HandlerContext(
@@ -754,13 +777,25 @@ class Host:
         )
         failure: tuple[Exception, str] | None = None
         started = self._handler_started(message)
+        attempt = asyncio.create_task(
+            self._call_handler(entry, context, message.model_copy(deep=True)), name=f"pgbus.host.attempt.{message.key}"
+        )
+        lease_lost = False
         try:
             try:
-                await self._call_handler(entry, context, message.model_copy(deep=True))
+                await asyncio.wait({attempt, renewal}, return_when=asyncio.FIRST_COMPLETED)
+                if not attempt.done():
+                    # The renewal task only ends on its own when the lease ran out: abort the attempt.
+                    lease_lost = True
+                    attempt.cancel()
+                    await asyncio.wait({attempt})
             finally:
                 renewal.cancel()
                 await asyncio.wait({renewal})
         except asyncio.CancelledError:
+            # The worker is being cancelled (the host is stopping): stop the attempt and give the message back.
+            attempt.cancel()
+            await asyncio.wait({attempt})
             self._handler_finished(message, "cancelled", time.perf_counter() - started)
             self._logger.warning(
                 "Handling of message %s (%s@%s) was cancelled; releasing its lease",
@@ -770,9 +805,31 @@ class Host:
             )
             await self._release_lease(message, token, conn)
             raise
-        except Exception as ex:
-            failure = (ex, _format_exception(ex))
         duration = time.perf_counter() - started
+        if lease_lost:
+            if not attempt.cancelled():
+                attempt.exception()  # retrieved: whatever the attempt ended with, its outcome no longer counts
+            self._handler_finished(message, "lease_lost", duration)
+            self._logger.warning(
+                "The lease of message %s (%s@%s) could not be renewed before it ran out; the attempt was aborted "
+                "and the message is left to its next claim",
+                message.key,
+                message.message_type,
+                message.queue_name,
+            )
+            return
+        if attempt.cancelled():
+            # The handler cancelled itself, or something cancelled it from inside: treat it as a host cancellation.
+            self._handler_finished(message, "cancelled", duration)
+            await self._release_lease(message, token, conn)
+            raise asyncio.CancelledError()
+        exception = attempt.exception()
+        if isinstance(exception, Exception):
+            failure = (exception, _format_exception(exception))
+        elif exception is not None:
+            self._handler_finished(message, "cancelled", duration)
+            await self._release_lease(message, token, conn)
+            raise exception
 
         # Reported even if settling raises: the claim then stays until its lease expires and the message is
         # attempted again, which "failed" describes.
@@ -805,30 +862,64 @@ class Host:
     def _lease_seconds(self, entry: HandlerRegistration) -> float:
         return entry.lease_seconds or self._setting.lease_seconds
 
-    async def _renew_lease(
+    async def _keep_lease(
         self,
         message: Message,
         token: int,
         lease_seconds: float,
         conn: asyncpg.connection.Connection,
         lock: asyncio.Lock,
+        lease: _Lease,
     ) -> None:
-        """Extend the claim every lease_seconds / 3 while the handler runs (HOT update of locked_until)."""
+        """Extend the claim every lease_seconds / 3 while the handler runs (HOT update of locked_until); return
+        when the lease's confirmed deadline has passed, which means the attempt must be aborted.
+
+        A renewal that fails, or matches no row (the message was claimed again or deleted), does not move the
+        deadline; the next one is tried a third of a lease later, and every renewal gives up at the deadline.
+        """
+        loop = asyncio.get_running_loop()
+        next_renewal = loop.time() + lease_seconds / 3
         while True:
-            await asyncio.sleep(lease_seconds / 3)
+            now = loop.time()
+            if now >= lease.deadline:
+                return
+            await asyncio.sleep(max(0.0, min(next_renewal, lease.deadline) - now))
+            now = loop.time()
+            if now >= lease.deadline:
+                return
+            next_renewal = now + lease_seconds / 3
             try:
-                async with lock:
-                    status = await conn.execute(
-                        """UPDATE pgbus.message SET locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
-                           WHERE key = $1 AND attempts = $2""",
-                        message.key,
-                        token,
-                        lease_seconds,
-                    )
-                if status == "UPDATE 1":
-                    self._m("lease_renewed", message.queue_name)
-            except (asyncpg.PostgresError, OSError):
+                async with _timeout(lease.deadline - now):
+                    async with lock:
+                        sent_at = loop.time()
+                        remaining = await self._renew_lease(message, token, lease_seconds, conn)
+            except asyncio.TimeoutError:
+                self._logger.warning("Renewing the lease of message %s did not finish in time", message.key)
+                continue
+            except Exception:
                 self._logger.warning("Could not renew the lease of message %s", message.key, exc_info=True)
+                continue
+            if remaining is None:
+                self._logger.warning(
+                    "The lease of message %s could not be renewed: it was claimed again or deleted", message.key
+                )
+                continue
+            lease.deadline = max(lease.deadline, sent_at + remaining)
+            self._m("lease_renewed", message.queue_name)
+
+    async def _renew_lease(
+        self, message: Message, token: int, lease_seconds: float, conn: asyncpg.connection.Connection
+    ) -> float | None:
+        """Extend our claim; the seconds it now has left by the database's clock, or None when it is not ours."""
+        remaining: float | None = await conn.fetchval(
+            """UPDATE pgbus.message SET locked_until = STATEMENT_TIMESTAMP() + $3 * interval '1 second'
+               WHERE key = $1 AND attempts = $2
+               RETURNING EXTRACT(EPOCH FROM locked_until - STATEMENT_TIMESTAMP())::float8""",
+            message.key,
+            token,
+            lease_seconds,
+        )
+        return remaining
 
     async def _release_lease(self, message: Message, token: int, conn: asyncpg.connection.Connection) -> None:
         """Give a claimed message back at once (the attempt does not count), e.g. when the host stops."""
@@ -1047,6 +1138,15 @@ class Host:
         self._m("message_dead_lettered", message.queue_name, message.message_type)
         await self._add_to_message_log(message, conn, error_message)
         await self._delete_message(message, conn)
+
+
+class _Lease:
+    """The deadline of a leased claim on the event loop's clock, moved forward by each confirmed renewal."""
+
+    __slots__ = ("deadline",)
+
+    def __init__(self, deadline: float):
+        self.deadline = deadline
 
 
 def _failure_outcome(ex: BaseException, dead_lettered: bool) -> str:

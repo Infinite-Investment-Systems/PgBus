@@ -116,11 +116,12 @@ What to alert on (Prometheus names; OpenTelemetry uses the dotted equivalents):
 | Messages are failing | `rate(pgbus_dead_letters_total[15m])` | above 0 (or above a baseline) |
 | Handlers keep retrying | `rate(pgbus_handlers_total{outcome=~"failed\|timed_out"}[5m])` | a large share of `rate(pgbus_handlers_total[5m])` |
 | Hosts die mid-message | `rate(pgbus_leases_expired_total[15m])` | above 0 |
+| Leased attempts aborted | `rate(pgbus_handlers_total{outcome="lease_lost"}[15m])` | above 0 |
 | Handlers slow down | `histogram_quantile(0.99, rate(pgbus_handler_duration_seconds_bucket[5m]))` | approaching `handler_timeout_seconds` or `lease_seconds` |
 | Sub-process workers crash | `rate(pgbus_process_pool_recycled_total{reason=~"crashed\|killed"}[15m])` | above 0 |
 | Consumers are idle while work waits | `pgbus_workers_active == 0` and `pgbus_queue_depth > 0` | for longer than the poll interval |
 
-Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered`, `cancelled` (the host stopped mid-attempt) and `stale` (leased mode: the attempt finished after its lease expired and another worker had claimed the message, so its result was discarded; any occurrence is worth investigating, see `lease_seconds`). `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how many sends share a notification.
+Handler outcomes are `ok`, `failed` (rescheduled), `timed_out` (rescheduled after `handler_timeout_seconds`), `dead_lettered`, `cancelled` (the host stopped mid-attempt), `stale` (leased mode: the attempt finished after its lease expired and another worker had claimed the message, so its result was discarded) and `lease_lost` (leased mode: the lease could not be renewed before it ran out, so the host aborted the attempt, cancelling the handler or killing its process, and left the message to its next claim). Any `stale` or `lease_lost` is worth investigating: they follow database outages, broken worker connections or a host whose event loop is blocked for longer than a third of `lease_seconds`. `pgbus_notifications_sent_total` against `pgbus_messages_sent_total` shows how many sends share a notification.
 
 ### Logs
 

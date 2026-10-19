@@ -21,8 +21,8 @@ from typing import Any, Literal
 
 logger = logging.getLogger(__name__)
 
-Outcome = Literal["ok", "failed", "dead_lettered", "timed_out", "cancelled", "stale"]
-OUTCOMES = ("ok", "failed", "dead_lettered", "timed_out", "cancelled", "stale")
+Outcome = Literal["ok", "failed", "dead_lettered", "timed_out", "cancelled", "stale", "lease_lost"]
+OUTCOMES = ("ok", "failed", "dead_lettered", "timed_out", "cancelled", "stale", "lease_lost")
 
 
 class Metrics:
@@ -32,10 +32,12 @@ class Metrics:
     message was rescheduled for another attempt, or its outcome could not be recorded and the message stays
     queued for another attempt), "timed_out" (the attempt exceeded handler_timeout_seconds and was rescheduled),
     "dead_lettered" (the attempt failed and the message went to the dead letters, whatever the reason),
-    "cancelled" (the host stopped mid-attempt; the message stays queued) and "stale" (leased mode: the attempt
-    ended after its lease had expired and the message had been claimed again, so its result was discarded). Every
-    handler_started is followed by exactly one handler_finished. An attempt is reported when it ends, before the
-    worker's transaction commits.
+    "cancelled" (the host stopped mid-attempt; the message stays queued), "stale" (leased mode: the attempt
+    finished, but its lease had expired and the message had been claimed again before the result could be
+    recorded, so the result was discarded) and "lease_lost" (leased mode: the lease could not be renewed before
+    it ran out, so the host aborted the attempt, cancelling the handler or killing its process, and left the
+    message to its next claim). Every handler_started is followed by exactly one handler_finished. An attempt is
+    reported when it ends, before the worker's transaction commits.
     """
 
     def message_pulled(self, queue: str, message_type: str) -> None:
@@ -234,7 +236,7 @@ class PrometheusMetrics(Metrics):
     notifications_sent_total, leases_renewed_total, leases_expired_total, workers_active,
     process_pool_recycled_total{reason}, queue_depth and oldest_message_age_seconds. Labels: queue and type
     where they apply, topic for publishes. The outcome label takes the values of Metrics.handler_finished: ok,
-    failed, timed_out, dead_lettered, cancelled and stale.
+    failed, timed_out, dead_lettered, cancelled, stale and lease_lost.
     """
 
     def __init__(
@@ -328,8 +330,8 @@ class OpenTelemetryMetrics(Metrics):
     pgbus.notifications.sent, pgbus.leases.renewed, pgbus.leases.expired, pgbus.workers.active,
     pgbus.process_pool.recycled (attribute reason), and the observable gauges pgbus.queue.depth and
     pgbus.queue.oldest_age (s). Attributes: queue and type where they apply, topic for publishes. The outcome
-    attribute takes the values of Metrics.handler_finished: ok, failed, timed_out, dead_lettered, cancelled and
-    stale.
+    attribute takes the values of Metrics.handler_finished: ok, failed, timed_out, dead_lettered, cancelled,
+    stale and lease_lost.
     """
 
     def __init__(self, meter: Any = None, meter_provider: Any = None):
