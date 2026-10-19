@@ -1,7 +1,7 @@
-"""The PgBus database schema: creation, version check and the v1-to-v2 migration.
+"""The PgBus database schema: creation, version check and the migrations from versions 1 and 2.
 
     await pgbus.schema.ensure(conn)    # create the schema on a database without it; no-op when current
-    await pgbus.schema.migrate(conn)   # convert a version 1 schema in place (also creates a missing one)
+    await pgbus.schema.migrate(conn)   # convert an older schema in place (also creates a missing one)
 
 or from a shell: `python -m pgbus.schema {ensure,migrate,version} DSN`.
 """
@@ -15,7 +15,10 @@ import asyncpg
 
 from pgbus.exceptions import SchemaVersionMismatch
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+
+# The migration from each older version to the next one, applied in sequence by migrate().
+_MIGRATIONS = {1: "migrate_v1_to_v2.sql", 2: "migrate_v2_to_v3.sql"}
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +27,7 @@ _ADVISORY_LOCK_KEY = 0x7067627573
 
 
 def sql(name: str) -> str:
-    """The text of one of the SQL files shipped in this package (v2.sql, migrate_v1_to_v2.sql)."""
+    """The text of one of the SQL files shipped in this package (v3.sql, migrate_v2_to_v3.sql, ...)."""
     return importlib.resources.files(__name__).joinpath(name).read_text(encoding="utf-8")
 
 
@@ -53,10 +56,13 @@ def _mismatch_message(version: int | None) -> str:
             "`python -m pgbus.schema ensure DSN`."
         )
     if version < SCHEMA_VERSION:
+        how = (
+            "Stop every host and producer, then run" if version < 2 else "Run (it is additive and safe while hosts run)"
+        )
         return (
             f"The pgbus schema is at version {version}, this release of PgBus needs version {SCHEMA_VERSION}. "
-            f"Stop every host and producer, then run `python -m pgbus.schema migrate DSN` "
-            f"(or `await pgbus.schema.migrate(conn)`); see docs/MIGRATION.md."
+            f"{how} `python -m pgbus.schema migrate DSN` (or `await pgbus.schema.migrate(conn)`); "
+            f"see docs/MIGRATION.md."
         )
     return (
         f"The pgbus schema is at version {version}, newer than version {SCHEMA_VERSION} that this release "
@@ -65,7 +71,7 @@ def _mismatch_message(version: int | None) -> str:
 
 
 async def ensure(conn: asyncpg.Connection) -> None:
-    """Create the version 2 schema on a database without one; do nothing when it is already current.
+    """Create the current schema on a database without one; do nothing when it is already current.
 
     Raises SchemaVersionMismatch for an older schema (run migrate()) or a newer one.
     """
@@ -73,7 +79,7 @@ async def ensure(conn: asyncpg.Connection) -> None:
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
         version = await current_version(conn)
         if version is None:
-            await conn.execute(sql("v2.sql"))
+            await conn.execute(sql("v3.sql"))
             logger.info("Created the pgbus schema, version %d", SCHEMA_VERSION)
         elif version != SCHEMA_VERSION:
             raise SchemaVersionMismatch(_mismatch_message(version))
@@ -82,18 +88,21 @@ async def ensure(conn: asyncpg.Connection) -> None:
 async def migrate(conn: asyncpg.Connection) -> int | None:
     """Bring the database to the current schema version, converting existing rows in place.
 
-    A version 1 schema is migrated in one transaction (all or nothing); a missing schema is created; a
-    current one is left alone. Returns the version found before migrating. Stop every host and producer first.
+    An older schema is taken through every intermediate version (1 to 2 to 3) in one transaction, all or nothing;
+    a missing schema is created; a current one is left alone. Returns the version found before migrating. From
+    version 1, stop every host and producer first; from version 2 the migration is additive and can run while
+    they work.
     """
     async with conn.transaction():
         await conn.execute("SELECT pg_advisory_xact_lock($1)", _ADVISORY_LOCK_KEY)
         version = await current_version(conn)
         if version is None:
-            await conn.execute(sql("v2.sql"))
+            await conn.execute(sql("v3.sql"))
             logger.info("Created the pgbus schema, version %d", SCHEMA_VERSION)
-        elif version == 1:
-            await conn.execute(sql("migrate_v1_to_v2.sql"))
-            logger.info("Migrated the pgbus schema from version 1 to version %d", SCHEMA_VERSION)
+        elif version < SCHEMA_VERSION:
+            for step in range(version, SCHEMA_VERSION):
+                await conn.execute(sql(_MIGRATIONS[step]))
+            logger.info("Migrated the pgbus schema from version %d to version %d", version, SCHEMA_VERSION)
         elif version != SCHEMA_VERSION:
             raise SchemaVersionMismatch(_mismatch_message(version))
     return version

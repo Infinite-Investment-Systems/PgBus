@@ -1,10 +1,12 @@
 # Migrating to PgBus 1.0
 
-PgBus 1.0 changes the import path, the handler registration model and the database schema. This guide covers both the database migration (schema version 1 to version 2) and the code changes.
+PgBus 1.0 changes the import path, the handler registration model and the database schema. This guide covers the database migrations (schema version 1 to version 3, and version 2, which 1.0.0a1 created, to version 3) and the code changes.
 
-## 1. Database: schema version 1 to version 2
+`pgbus schema migrate DSN` takes a database from whatever version it is at to the current one (3), through every intermediate version, in one transaction.
 
-Schema version 1 is what the old `infsystems/pgbus/database/setup.sql` created. Version 2 is created by `pgbus/schema/v2.sql`. The database records its version in `pgbus.schema_version`; a database with the `pgbus` tables but no `schema_version` table is version 1.
+## 1. Database: schema version 1 to version 2 (and on to 3)
+
+Schema version 1 is what the old `infsystems/pgbus/database/setup.sql` created. Version 2 is what `pgbus/schema/v2.sql` (PgBus 1.0.0a1) created; version 3 is created by `pgbus/schema/v3.sql`. A version 1 database is taken through version 2 to version 3 in the same transaction; this section describes the version 1 to 2 step, [section 2](#2-database-schema-version-2-to-version-3) the step to version 3. The database records its version in `pgbus.schema_version`; a database with the `pgbus` tables but no `schema_version` table is version 1.
 
 PgBus 1.0 checks the version when a `Bus` is created with `Bus.from_connection_string()` (or on its first registration lookup) and when a `Host` starts. On any other version it raises `SchemaVersionMismatch` with instructions.
 
@@ -15,7 +17,7 @@ PgBus 1.0 checks the version when a `Bus` is created with `Bus.from_connection_s
 | `message` | `key` becomes `uuid`; `scheduled_at` becomes `timestamptz`; `dequeued_at` is dropped; new columns `payload_hash` (sha256 of the payload), `deduplicate`, `enqueued_at`, `attempts`, `locked_until`, `first_failed_at`; the `(queue_name)` index is replaced by `(queue_name, priority DESC, key)`, `(queue_name, scheduled_at)` and the partial unique index used for duplicate prevention; `fillfactor = 70` and per-table autovacuum settings. |
 | `dead_letter` | `key` becomes `uuid` and the primary key; `error` is renamed `last_error`; timestamps become `timestamptz`; `dequeued_at` becomes nullable; new columns `enqueued_at`, `attempts`, `first_failed_at`; index on `(queue_name, captured_at)`. |
 | `message_log` | `key` becomes `uuid`; timestamps become `timestamptz` (`scheduled_at`, `dequeued_at` nullable); new `id bigint` identity primary key, `attempts`, `enqueued_at`; indexes on `(processed_at)` and `(key)` next to `(correlation_key)`. |
-| `registration` | `handler_function` is dropped (handlers are registered in code); new nullable retry policy columns `max_attempts`, `backoff_base_seconds`, `backoff_factor`, `max_backoff_seconds`; `keep_log` defaults to `false`; index on `topic_name`. |
+| `registration` | `handler_function` is renamed `handler_name` and becomes nullable; it is informational only, since handlers are registered in code (but see [Migrating from table-driven dispatch](#migrating-from-table-driven-dispatch)); new nullable retry policy columns `max_attempts`, `backoff_base_seconds`, `backoff_factor`, `max_backoff_seconds`; `keep_log` defaults to `false`; index on `topic_name`. |
 | `schema_version` | New: one row per applied version. |
 
 Every existing row is kept and converted in place:
@@ -48,14 +50,31 @@ Version 1 stored naive `timestamp` values, written by `STATEMENT_TIMESTAMP()` an
    await pgbus.schema.migrate(conn)
    ```
 
-   The whole migration runs in one transaction: it either completes or leaves the database untouched. It takes an advisory lock, so two concurrent runs do not collide, and running it on a database that is already at version 2 does nothing. On a database without a `pgbus` schema it creates version 2.
+   The whole migration runs in one transaction: it either completes or leaves the database untouched. It takes an advisory lock, so two concurrent runs do not collide, and running it on a database that is already at the current version does nothing. On a database without a `pgbus` schema it creates the current version.
 4. Deploy the 1.0 code (see below) and start the hosts. Each host writes its registrations on start, filling the new retry policy columns.
 
 `python -m pgbus.schema version DSN` prints the current version; `python -m pgbus.schema ensure DSN` creates the schema on an empty database (and refuses to touch an older one).
 
-The SQL is in `pgbus/schema/migrate_v1_to_v2.sql` inside the installed package if you prefer to review it or run it with your own tooling; wrap it in a transaction and run it in the right `TimeZone`.
+The SQL is in `pgbus/schema/migrate_v1_to_v2.sql` and `migrate_v2_to_v3.sql` inside the installed package if you prefer to review it or run it with your own tooling; run both, in that order, in one transaction and in the right `TimeZone`.
 
-## 2. Code
+Scripts, runbooks or SQL that wrote `pgbus.registration.handler_function` must write `handler_name` instead.
+
+## 2. Database: schema version 2 to version 3
+
+Version 3 (PgBus 1.0.0a2) is additive:
+
+| Object | Change |
+|---|---|
+| `registration.handler_name` | New `varchar(255)` column, nullable and informational: hosts write the dotted name of each registered handler (`module.qualname`) and never read it for dispatch. On a database that came from version 1 it already holds the old `handler_function` values. |
+| `pgbus.uuid7()` | New function: a UUIDv7 key, made on the server. |
+| `pgbus.send(queue_name, message_type, payload, priority, correlation_key, delay)` | New function: the SQL producer API (see [Sending from SQL](OPERATIONS.md#sending-from-sql)). |
+| `pgbus.notify(queue_name)` | New function: wake the hosts of a queue. |
+
+No existing row or column changes, so the migration is online-safe: it holds an exclusive lock on `pgbus.registration` for a moment (to add the column) and touches no other table. Run `pgbus schema migrate DSN` while 1.0.0a1 hosts and producers keep running, then roll out 1.0.0a2. A 1.0.0a1 process started after the migration refuses the newer schema (`SchemaVersionMismatch`), and a 1.0.0a2 process refuses a version 2 database, so migrate first, then restart onto the new release.
+
+To have `pgbus.uuid7()` use pgcrypto's random generator, install the extension before migrating; otherwise the function uses the built-in `gen_random_uuid()`.
+
+## 3. Code
 
 | 0.x | 1.0 |
 |---|---|

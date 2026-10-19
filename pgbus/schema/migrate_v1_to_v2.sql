@@ -11,8 +11,10 @@ CREATE TABLE pgbus.schema_version(
     ,applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- registration: routing metadata only, plus the retry policy columns.
-ALTER TABLE pgbus.registration DROP COLUMN IF EXISTS handler_function;
+-- registration: routing metadata only, plus the retry policy columns. handler_function survives, informational
+-- only, as handler_name (see Registry.from_database()); migrate_v2_to_v3.sql widens it to VARCHAR(255).
+ALTER TABLE pgbus.registration RENAME COLUMN handler_function TO handler_name;
+ALTER TABLE pgbus.registration ALTER COLUMN handler_name DROP NOT NULL;
 ALTER TABLE pgbus.registration ALTER COLUMN keep_log SET DEFAULT FALSE;
 ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS max_attempts INT;
 ALTER TABLE pgbus.registration ADD COLUMN IF NOT EXISTS backoff_base_seconds DOUBLE PRECISION;

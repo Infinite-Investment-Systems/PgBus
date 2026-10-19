@@ -38,9 +38,9 @@ async def insert_dead_letter(db, queue: str, error: str, message_type: str = "ms
 
 
 async def test_schema_version_and_ensure(db):
-    assert await run("schema", "version", POSTGRES_URL) == (0, "pgbus schema version 2\n")
-    assert await run("schema", "ensure", POSTGRES_URL) == (0, "pgbus schema version 2 is in place\n")
-    assert await run("schema", "migrate", POSTGRES_URL) == (0, "pgbus schema version 2 is in place\n")
+    assert await run("schema", "version", POSTGRES_URL) == (0, "pgbus schema version 3\n")
+    assert await run("schema", "ensure", POSTGRES_URL) == (0, "pgbus schema version 3 is in place\n")
+    assert await run("schema", "migrate", POSTGRES_URL) == (0, "pgbus schema version 3 is in place\n")
 
 
 async def test_queues_shows_counts_per_queue(bus, db, prefix):

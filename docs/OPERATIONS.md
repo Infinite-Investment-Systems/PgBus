@@ -38,13 +38,31 @@ Set it on `Bus(notify_mode=...)` for producers and on `HostSettings.notify_mode`
 
 If you send with `conn=` inside your own transaction, call `await bus.flush_notifications(conn)` after `COMMIT`. Forgetting it only costs latency (up to the poll interval), never delivery.
 
+## Sending from SQL
+
+pg_cron jobs, triggers and producers written in other languages send with the SQL producer API (schema version 3):
+
+```sql
+SELECT pgbus.send('reports', 'nightly_etl', '{"day": "2026-10-19"}');   -- the new key, or NULL
+SELECT pgbus.send('reports', 'reminder', 'payload', priority => 5, correlation_key => 'c-42',
+                  delay => interval '10 minutes');
+SELECT pgbus.notify('reports');                                          -- wake the hosts of a queue
+SELECT pgbus.uuid7();                                                    -- a UUIDv7 key
+```
+
+`pgbus.send(queue_name, message_type, payload, priority = 0, correlation_key = NULL, delay = '0')` behaves like `Bus.send()`: it raises (SQLSTATE `P0002`, `no_data_found`) when the registration does not exist, stores the payload's sha256 (equal to the Python producer's hash), applies duplicate prevention when the registration has `prevent_duplication` (returning `NULL` instead of a key when it drops the message), and inserts with a server-made UUIDv7 key. A paused registration still accepts messages. Prefer it to inserting into `pgbus.message` directly: it keeps working when the table changes, and a direct insert must compute `payload_hash` and `deduplicate` exactly as it does.
+
+Notification: a message due now is announced with `pg_notify(queue, '')`, which Postgres delivers when the caller's transaction commits (and not at all if it rolls back). Unlike the Python producer, whose NOTIFY is sent after the commit in a separate tiny transaction, a SQL sender's NOTIFY runs inside the caller's own transaction, which then takes the database-wide NOTIFY commit lock as it commits. That is harmless for pg_cron jobs and occasional triggers. For a hot SQL producer (a trigger on a busy table), run the hosts that consume its queues with `notify_mode` `"off"` and rely on adaptive polling, or send in batches and call `pgbus.notify(queue)` once per batch. A delayed message (`delay` above zero) is not announced: hosts find it with the timer they arm after an empty pull, or on their next poll, at most `poll_interval_seconds` after it is due; call `pgbus.notify(queue)` after sending it to make an idle host arm its timer at once.
+
+Keys: `pgbus.uuid7()` puts the server's clock, in milliseconds, in the first 48 bits, so SQL-sent and Python-sent messages are ordered by time together. The random bits come from pgcrypto's `gen_random_bytes()` when the extension was installed when the schema was created or migrated, else from the built-in `gen_random_uuid()`; both give unique, valid version 7 keys. Ordering caveat: keys are ordered by millisecond only, so messages of equal priority sent in the same millisecond are pulled in random order among themselves, and keys made on the database server and on producer hosts interleave by their respective clocks.
+
 ## Polling
 
 Each queue is polled adaptively: one second after a poll found work, then 2, 4, 8 ... seconds up to `HostSettings.poll_interval_seconds` (default 60). A poll is a single indexed query. The poll interval is the worst-case latency for requeued dead letters when notifications are off and for anything whose notification was lost. Rescheduled retries and deferred or scheduled messages do not wait for a poll: whenever a pull finds nothing due, the host arms a timer for the earliest message scheduled in the future (`defer` and `schedule` notify the queue, so an idle host does this at once), and the host that rescheduled a retry wakes the queue when it is due.
 
 ## Autovacuum and bloat
 
-`pgbus.message` is a churn table: every message is an insert and a delete, plus in leased mode heap-only updates of `attempts` and `locked_until`. Schema version 2 ships the settings this needs:
+`pgbus.message` is a churn table: every message is an insert and a delete, plus in leased mode heap-only updates of `attempts` and `locked_until`. The schema ships the settings this needs:
 
 ```sql
 ALTER TABLE pgbus.message SET (fillfactor = 70,
@@ -183,7 +201,7 @@ Paused registrations: `SELECT queue_name, message_type FROM pgbus.registration W
 
 ## Schema
 
-`pgbus schema version DSN` (or `python -m pgbus.schema version DSN`) prints the schema version, `ensure` creates it on an empty database, `migrate` converts an older one (see [MIGRATION.md](MIGRATION.md)). Producers and hosts refuse to run against a schema version they do not support (`SchemaVersionMismatch`).
+`pgbus schema version DSN` (or `python -m pgbus.schema version DSN`) prints the schema version, `ensure` creates it on an empty database, `migrate` converts an older one (see [MIGRATION.md](MIGRATION.md); from version 2 the migration is additive and safe while hosts run). Producers and hosts refuse to run against a schema version they do not support (`SchemaVersionMismatch`).
 
 ## Sub-process handlers
 

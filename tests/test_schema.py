@@ -1,4 +1,4 @@
-"""Schema v2, the version check and the v1-to-v2 migration (P0-6, P1-5, P1-6, P1-7, section 7.2)."""
+"""Schema v3, the version check, the v1-to-v3 and v2-to-v3 migrations and the SQL producer API."""
 
 import asyncio
 import datetime
@@ -13,11 +13,13 @@ import asyncpg
 import pytest
 import uuid6
 
-from pgbus import Bus, SchemaVersionMismatch, schema
+from pgbus import Bus, HostSettings, SchemaVersionMismatch, schema
 from tests import handlers
 from tests.conftest import POSTGRES_URL, count, new_host, register, registration, running_host, wait_until
 
 V1_SQL = (pathlib.Path(__file__).parent / "fixtures" / "setup_v1.sql").read_text()
+# The historical version 2 schema, as 1.0.0a1 created it.
+V2_SQL = schema.sql("v2.sql")
 
 
 @pytest.fixture
@@ -49,8 +51,8 @@ async def scratch_dsn(make_database):
     return await make_database()
 
 
-async def test_schema_is_version_2(db):
-    assert await schema.current_version(db) == schema.SCHEMA_VERSION == 2
+async def test_schema_is_version_3(db):
+    assert await schema.current_version(db) == schema.SCHEMA_VERSION == 3
 
 
 async def test_message_table_shape(db):
@@ -167,7 +169,7 @@ async def test_ensure_creates_the_schema_on_an_empty_database(scratch_dsn):
             await schema.check(conn)
         await schema.ensure(conn)
         await schema.ensure(conn)  # idempotent
-        assert await schema.current_version(conn) == 2
+        assert await schema.current_version(conn) == 3
     finally:
         await conn.close()
 
@@ -239,11 +241,11 @@ async def test_migration_converts_a_populated_version_1_database(scratch_dsn, ma
         timeout=60,
     )
     assert result.returncode == 0, result.stderr
-    assert "migrated from version 1 to 2" in result.stdout
+    assert "migrated from version 1 to 3" in result.stdout
 
     conn = await asyncpg.connect(scratch_dsn)
     try:
-        assert await schema.current_version(conn) == 2
+        assert await schema.current_version(conn) == 3
         rows = {str(r["key"]): r for r in await conn.fetch("SELECT * FROM pgbus.message")}
         assert set(rows) == {k1, k2, k3}
         assert rows[k1]["payload_hash"] == hashlib.sha256(b"p1").digest()
@@ -269,12 +271,15 @@ async def test_migration_converts_a_populated_version_1_database(scratch_dsn, ma
             )
         }
         assert "handler_function" not in columns and "max_attempts" in columns
+        # handler_function survives as handler_name, informational, and no longer required.
+        names = await conn.fetch("SELECT message_type, handler_name FROM pgbus.registration ORDER BY 1")
+        assert [tuple(r) for r in names] == [("created", "old.module.handler"), ("loose", "old.module.handler")]
 
         # The migrated database has the same shape as a freshly created one.
         assert await _shape(conn) == await _fresh_shape(await make_database())
 
         # Migrating again is a no-op.
-        assert await schema.migrate(conn) == 2
+        assert await schema.migrate(conn) == 3
     finally:
         await conn.close()
 
@@ -315,15 +320,155 @@ async def _shape(conn) -> tuple:
         """SELECT relname, reloptions FROM pg_class
            WHERE relnamespace = 'pgbus'::regnamespace AND relkind = 'r' ORDER BY relname"""
     )
-    assert len(columns) > 40 and len(indexes) > 10
-    return ([tuple(r) for r in columns], [tuple(r) for r in indexes], [tuple(r) for r in options])
+    functions = await conn.fetch(
+        """SELECT p.oid::regprocedure::text, pg_get_function_result(p.oid), pg_get_function_arguments(p.oid),
+                  regexp_replace(p.prosrc, '\\s+', ' ', 'g')
+           FROM pg_proc p WHERE p.pronamespace = 'pgbus'::regnamespace ORDER BY 1"""
+    )
+    assert len(columns) > 40 and len(indexes) > 10 and len(functions) == 3
+    return (
+        [tuple(r) for r in columns],
+        [tuple(r) for r in indexes],
+        [tuple(r) for r in options],
+        [tuple(r) for r in functions],
+    )
 
 
 async def _fresh_shape(dsn: str) -> tuple:
-    """The shape of the schema that v2.sql creates on an empty database."""
+    """The shape of the schema that v3.sql creates on an empty database."""
     conn = await asyncpg.connect(dsn)
     try:
         await schema.ensure(conn)
         return await _shape(conn)
     finally:
         await conn.close()
+
+
+async def test_migration_converts_a_populated_version_2_database(scratch_dsn, make_database):
+    """v2 (as 1.0.0a1 created it) to v3 is additive: every row stays, the new column is NULL."""
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        await conn.execute(V2_SQL)
+        await conn.execute(
+            """INSERT INTO pgbus.registration(queue_name, message_type, prevent_duplication)
+               VALUES ('orders', 'created', TRUE)"""
+        )
+        key = uuid6.uuid7()
+        await conn.execute(
+            """INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash, deduplicate)
+               VALUES ($1, 'orders', 'created', 'p1', sha256('p1'::bytea), TRUE)""",
+            key,
+        )
+        with pytest.raises(SchemaVersionMismatch, match="safe while hosts run"):
+            await schema.check(conn)
+
+        assert await schema.migrate(conn) == 2
+
+        assert await schema.current_version(conn) == 3
+        assert await conn.fetchval("SELECT key FROM pgbus.message") == key
+        assert await conn.fetchval("SELECT handler_name FROM pgbus.registration") is None
+        assert await _shape(conn) == await _fresh_shape(await make_database())
+        # The migrated duplicate-prevention index and the new function agree.
+        assert await conn.fetchval("SELECT pgbus.send('orders', 'created', 'p1')") is None
+    finally:
+        await conn.close()
+
+
+async def test_uuid7_is_a_time_ordered_version_7_uuid(db):
+    keys = [await db.fetchval("SELECT pgbus.uuid7()") for _ in range(3)]
+    for key in keys:
+        assert key.version == 7 and key.variant == uuid.RFC_4122
+        seconds = int(key.hex[:12], 16) / 1000
+        assert abs(seconds - datetime.datetime.now(datetime.timezone.utc).timestamp()) < 60
+    later = await db.fetchval("SELECT pgbus.uuid7() FROM pg_sleep(0.01)")
+    assert all(later > key for key in keys)
+    # Keys made by Python producers sort after it too (same clock here).
+    await asyncio.sleep(0.01)
+    assert uuid6.uuid7() > later
+
+
+async def test_uuid7_uses_pgcrypto_when_installed(scratch_dsn):
+    conn = await asyncpg.connect(scratch_dsn)
+    try:
+        if not await conn.fetchval("SELECT TRUE FROM pg_available_extensions WHERE name = 'pgcrypto'"):
+            pytest.skip("pgcrypto is not available on this server")
+        await conn.execute("CREATE SCHEMA crypto; CREATE EXTENSION pgcrypto SCHEMA crypto")
+        await schema.ensure(conn)
+        assert "crypto.gen_random_bytes" in await conn.fetchval("SELECT prosrc FROM pg_proc WHERE proname = 'uuid7'")
+        keys = await conn.fetch("SELECT pgbus.uuid7() AS k FROM generate_series(1, 200)")
+        assert all(r["k"].version == 7 and r["k"].variant == uuid.RFC_4122 for r in keys)
+        assert len({r["k"] for r in keys}) == 200
+    finally:
+        await conn.close()
+
+
+async def test_sql_send_is_consumed_by_a_host(bus, db, prefix, settings):
+    queue = prefix + "sqlsend"
+    await register(bus, registration(queue, "ok_handler"))
+    async with running_host(bus, db, [queue], settings, polling=False):
+        # Committed by the statement's own transaction; its NOTIFY wakes the host (polling is off).
+        key = await db.fetchval("SELECT pgbus.send($1, 'msg', 'from sql', 5, 'corr-1')", queue)
+        assert key.version == 7
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=1))
+    row = await db.fetchrow(
+        "SELECT key, payload, priority, correlation_key FROM pgbus.message_log WHERE queue_name = $1", queue
+    )
+    assert tuple(row) == (key, "from sql", 5, "corr-1")
+    assert handlers.CALLS[queue] == ["from sql"]
+
+
+async def test_sql_send_deduplicates_like_bus_send(bus, db, prefix):
+    queue = prefix + "sqldedup"
+    await register(bus, registration(queue, "ok_handler", prevent_duplication=True))
+
+    assert await db.fetchval("SELECT pgbus.send($1, 'msg', 'same')", queue) is not None
+    assert await db.fetchval("SELECT pgbus.send($1, 'msg', 'same')", queue) is None
+    assert await bus.send(queue, "msg", payload="same") is False  # the hash matches the Python producer's
+    assert await bus.send(queue, "msg", payload="other") is True
+    assert await db.fetchval("SELECT pgbus.send($1, 'msg', 'other')", queue) is None
+    assert await count(db, "message", queue) == 2
+
+
+async def test_sql_send_without_dedup_inserts_every_copy(bus, db, prefix):
+    queue = prefix + "sqlnodedup"
+    await register(bus, registration(queue, "ok_handler", prevent_duplication=False))
+    for _ in range(2):
+        assert await db.fetchval("SELECT pgbus.send($1, 'msg', 'same')", queue) is not None
+    assert await count(db, "message", queue) == 2
+
+
+async def test_sql_send_rejects_an_unknown_registration_and_bad_arguments(db, prefix):
+    with pytest.raises(asyncpg.NoDataFoundError, match="nope@" + prefix):
+        await db.fetchval("SELECT pgbus.send($1, 'nope', 'x')", prefix + "missing")
+    with pytest.raises(asyncpg.InvalidParameterValueError):
+        await db.fetchval("SELECT pgbus.send($1, 'nope', 'x', delay => interval '-1 second')", prefix + "missing")
+
+
+async def test_sql_delayed_send_is_picked_up_when_due(bus, db, prefix):
+    queue = prefix + "sqldelay"
+    await register(bus, registration(queue, "ok_handler"))
+    settings = HostSettings(max_attempts=1, poll_interval_seconds=1)
+    async with running_host(bus, db, [queue], settings):
+        sent = await db.fetchval("SELECT clock_timestamp()")
+        await db.fetchval("SELECT pgbus.send($1, 'msg', 'later', delay => interval '2 seconds')", queue)
+        await asyncio.sleep(1)
+        assert handlers.CALLS[queue] == []  # not due yet
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=1), timeout=15)
+    processed = await db.fetchval("SELECT processed_at FROM pgbus.message_log WHERE queue_name = $1", queue)
+    assert processed - sent >= datetime.timedelta(seconds=2)
+
+
+async def test_sql_notify_wakes_the_host(bus, db, prefix, settings):
+    queue = prefix + "sqlnotify"
+    await register(bus, registration(queue, "ok_handler"))
+    async with running_host(bus, db, [queue], settings, polling=False):
+        # A message inserted without any notification waits until pgbus.notify() announces it.
+        await db.execute(
+            """INSERT INTO pgbus.message(key, queue_name, message_type, payload, payload_hash)
+               VALUES (pgbus.uuid7(), $1, 'msg', 'quiet', sha256('quiet'::bytea))""",
+            queue,
+        )
+        await asyncio.sleep(1)
+        assert handlers.CALLS[queue] == []
+        await db.execute("SELECT pgbus.notify($1)", queue)
+        assert await wait_until(lambda: count(db, "message_log", queue, expected=1))
