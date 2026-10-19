@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import datetime
 import uuid
-from typing import Annotated, Literal
+import warnings
+from typing import Annotated, Any, Literal, TypeVar
 
 from pydantic import BaseModel, Field, StringConstraints
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+_Settings = TypeVar("_Settings", bound="HostSettings")
 
 
 class Message(BaseModel):
@@ -104,3 +107,47 @@ class HostSettings(BaseSettings):
 
     # Only PGBUS_-prefixed environment variables (e.g. PGBUS_MAX_ATTEMPTS) override these defaults.
     model_config = SettingsConfigDict(env_prefix="PGBUS_", case_sensitive=False)
+
+    @classmethod
+    def from_legacy(
+        cls: type[_Settings],
+        retry_count: int | None = None,
+        retry_wait_time: float | None = None,
+        timeout_in_minutes: float | None = None,
+        **fields: Any,
+    ) -> _Settings:
+        """Settings from the 0.x PgBusHostSettings fields, for configuration that still uses them (deprecated).
+
+        retry_count n becomes max_attempts n + 1; retry_wait_time w, whose waits were w ** attempt, becomes
+        backoff_base_seconds w and backoff_factor w (at least 1), and with retry_count also max_backoff_seconds
+        w ** n; timeout_in_minutes m becomes poll_interval_seconds m * 60. Each is mapped only when given; any
+        other field passes through, and a new-style field given explicitly wins over a mapped one. Emits a
+        DeprecationWarning naming the new fields.
+        """
+        mapped: dict[str, Any] = {}
+        if retry_count is not None:
+            mapped["max_attempts"] = retry_count + 1
+        if retry_wait_time is not None:
+            mapped["backoff_base_seconds"] = retry_wait_time
+            mapped["backoff_factor"] = max(1.0, retry_wait_time)
+            if retry_count is not None:
+                mapped["max_backoff_seconds"] = retry_wait_time**retry_count
+        if timeout_in_minutes is not None:
+            mapped["poll_interval_seconds"] = timeout_in_minutes * 60
+        if mapped:
+            legacy = [
+                name
+                for name, value in (
+                    ("retry_count", retry_count),
+                    ("retry_wait_time", retry_wait_time),
+                    ("timeout_in_minutes", timeout_in_minutes),
+                )
+                if value is not None
+            ]
+            warnings.warn(
+                f"{', '.join(legacy)} {'is' if len(legacy) == 1 else 'are'} deprecated; use "
+                f"{', '.join(f'{k}={v!r}' for k, v in mapped.items())} instead",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+        return cls(**{**mapped, **fields})

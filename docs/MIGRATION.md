@@ -93,6 +93,7 @@ To have `pgbus.uuid7()` use pgcrypto's random generator, install the extension b
 | `timeout_in_minutes=1` | `poll_interval_seconds=60`, with adaptive polling (1 s after finding work, doubling up to the interval) |
 | `bus.defer(message, minutes_in_future=5)` | `bus.defer(message, timedelta(minutes=5))` or `bus.defer(message, 300)`; `bus.schedule(message, at)` for an aware datetime |
 | `PGBUS_RETRY_COUNT`, `PGBUS_TIMEOUT_IN_MINUTES` environment variables | `PGBUS_MAX_ATTEMPTS`, `PGBUS_POLL_INTERVAL_SECONDS`, ... |
+| Configuration files that still carry `retry_count`, `retry_wait_time`, `timeout_in_minutes` | `HostSettings.from_legacy(retry_count=3, retry_wait_time=2, timeout_in_minutes=1, **other_fields)` maps them (`max_attempts = retry_count + 1`, `backoff_base_seconds = backoff_factor = retry_wait_time`, `max_backoff_seconds = retry_wait_time ** retry_count`, `poll_interval_seconds = timeout_in_minutes * 60`) with a `DeprecationWarning`; the waits stay `retry_wait_time ** attempt`. Rename the keys at your pace. |
 | `run_as_subprocess=True`: a new process and a `multiprocessing.Manager` per message | a recycled worker pool (`subprocess_pool_size`, `max_tasks_per_child`, `subprocess_max_rss_mb`), or `isolation="fresh"` for a process per message; always leased mode |
 
 Behaviour changes to be aware of:
