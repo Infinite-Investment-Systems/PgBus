@@ -24,7 +24,7 @@ from typing import Any, TextIO
 
 import asyncpg
 
-from pgbus import schema
+from pgbus import inspect, schema
 from pgbus.bus import Bus
 from pgbus.exceptions import SchemaVersionMismatch
 from pgbus.host import error_summary
@@ -164,41 +164,15 @@ async def _schema(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
 async def _queues(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
     conn = await _connect(dsn)
     try:
-        rows = await conn.fetch(
-            """WITH queues AS (SELECT queue_name FROM pgbus.registration
-                               UNION SELECT queue_name FROM pgbus.message
-                               UNION SELECT queue_name FROM pgbus.dead_letter),
-                    pending AS (SELECT * FROM pgbus.message
-                                WHERE scheduled_at <= now() AND (locked_until IS NULL OR locked_until <= now()))
-               SELECT q.queue_name,
-                      (SELECT count(*) FROM pending p WHERE p.queue_name = q.queue_name) AS pending,
-                      (SELECT EXTRACT(EPOCH FROM now() - min(p.scheduled_at))::float8
-                       FROM pending p WHERE p.queue_name = q.queue_name) AS oldest_pending,
-                      count(m.key) FILTER (WHERE m.scheduled_at > now()) AS scheduled,
-                      count(m.key) FILTER (WHERE m.locked_until > now()) AS leased,
-                      count(m.key) FILTER (WHERE m.attempts > 0) AS retrying,
-                      (SELECT count(*) FROM pgbus.dead_letter d WHERE d.queue_name = q.queue_name) AS dead
-               FROM queues q
-               LEFT JOIN pgbus.message m ON m.queue_name = q.queue_name
-               GROUP BY q.queue_name
-               ORDER BY q.queue_name"""
-        )
+        stats = await inspect.queue_stats(conn)
     finally:
         await conn.close()
     _table(
         out,
         ["QUEUE", "PENDING", "SCHEDULED", "LEASED", "OLDEST PENDING", "ATTEMPTS>0", "DEAD"],
         [
-            [
-                r["queue_name"],
-                r["pending"],
-                r["scheduled"],
-                r["leased"],
-                _age(r["oldest_pending"]),
-                r["retrying"],
-                r["dead"],
-            ]
-            for r in rows
+            [s.queue_name, s.pending, s.scheduled, s.leased, _age(s.oldest_pending), s.retrying, s.dead_letters]
+            for s in stats
         ],
         empty="no queues",
     )
@@ -208,16 +182,7 @@ async def _queues(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
 async def _dead_letters(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
     conn = await _connect(dsn)
     try:
-        rows = await conn.fetch(
-            """SELECT key, queue_name, message_type, attempts, captured_at, last_error
-               FROM pgbus.dead_letter
-               WHERE ($1::text IS NULL OR queue_name = $1) AND ($2::text IS NULL OR message_type = $2)
-               ORDER BY captured_at DESC, key
-               LIMIT $3""",
-            args.queue,
-            args.type,
-            args.limit,
-        )
+        rows = await inspect.messages(conn, args.queue, args.type, "dead_letter", limit=args.limit)
     finally:
         await conn.close()
     _table(
@@ -225,12 +190,12 @@ async def _dead_letters(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
         ["KEY", "QUEUE", "TYPE", "ATTEMPTS", "CAPTURED AT", "LAST ERROR"],
         [
             [
-                str(r["key"]),
-                r["queue_name"],
-                r["message_type"],
-                r["attempts"],
-                _time(r["captured_at"]),
-                _truncate(error_summary(r["last_error"]), 100),
+                str(r.key),
+                r.queue_name,
+                r.message_type,
+                r.attempts,
+                _time(r.captured_at),
+                _truncate(error_summary(r.last_error), 100),
             ]
             for r in rows
         ],
@@ -254,7 +219,7 @@ async def _requeue(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
 async def _registrations(dsn: str, args: argparse.Namespace, out: TextIO) -> int:
     conn = await _connect(dsn)
     try:
-        rows = await conn.fetch("SELECT * FROM pgbus.registration ORDER BY queue_name, message_type")
+        rows = await inspect.registrations(conn)
     finally:
         await conn.close()
     _table(
@@ -262,15 +227,15 @@ async def _registrations(dsn: str, args: argparse.Namespace, out: TextIO) -> int
         ["QUEUE", "TYPE", "TOPIC", "ACTIVE", "SUBPROCESS", "DEDUP", "LOG", "MAX ATTEMPTS", "HANDLER"],
         [
             [
-                r["queue_name"],
-                r["message_type"],
-                r["topic_name"] or "-",
-                _yes(r["is_active"]),
-                _yes(r["run_as_subprocess"]),
-                _yes(r["prevent_duplication"]),
-                _yes(r["keep_log"]),
-                r["max_attempts"] if r["max_attempts"] is not None else "default",
-                r["handler_name"] or "-",
+                r.queue_name,
+                r.message_type,
+                r.topic_name or "-",
+                _yes(r.is_active),
+                _yes(r.run_as_subprocess),
+                _yes(r.prevent_duplication),
+                _yes(r.keep_log),
+                r.max_attempts if r.max_attempts is not None else "default",
+                r.handler_name or "-",
             ]
             for r in rows
         ],
@@ -346,10 +311,10 @@ def _table(out: TextIO, header: list[str], rows: list[list[Any]], empty: str) ->
         print(line.rstrip(), file=out)
 
 
-def _age(seconds: float | None) -> str:
-    if seconds is None:
+def _age(age: datetime.timedelta | None) -> str:
+    if age is None:
         return "-"
-    seconds = int(max(seconds, 0))
+    seconds = int(max(age.total_seconds(), 0))
     if seconds < 60:
         return f"{seconds}s"
     if seconds < 3600:

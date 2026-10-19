@@ -236,6 +236,7 @@ pgbus schema version
 - Dead letters keep the message key. `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, `message_type=`, `limit=`, `all=True`) moves them back.
 - `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts hear about changes at once through `pgbus_registration_changed`; producers within `registration_ttl_seconds`, or at once with `watch_registrations=True`.
 - The same from a shell: `pgbus requeue`, `pgbus pause`/`resume` (see [Command line](#command-line)).
+- `pgbus.inspect` has the admin queries as plain async functions over a connection, for an admin page or a health check in any framework: `registrations(conn, since=...)` (each registration with queued, processed and dead-letter counts and its oldest due message's age), `queue_stats(conn, queues)`, `dead_letters_by_type`, `messages(conn, queue, type, "queued" | "dead_letter", limit, offset)`, `processed(conn, queue, type, since, until, limit)`, `elapsed_time_series(...)` (time to dequeue and to process per time bucket, from `message_log`) and `delete_messages(conn, keys)`. They return frozen dataclasses; the `pgbus` command is built on them.
 - Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring): [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md).
 
 ## Errors

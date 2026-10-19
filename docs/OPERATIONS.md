@@ -143,6 +143,8 @@ Every command takes the DSN as its first argument or from `POSTGRES_URL`.
 
 ### Queries
 
+`pgbus.inspect` wraps the useful queries as async functions over a connection, returning dataclasses: `registrations` (per registration: queued, processed and dead-letter counts, oldest due age, `handler_name`, `is_active`; `since=` limits the processed and dead-letter counts), `queue_stats` (what `pgbus queues` prints), `dead_letters_by_type`, `messages` (browse queued messages in pull order, or dead letters newest first), `processed` (the message log in a time window), `elapsed_time_series` (average, maximum or total time to dequeue and to process per time bucket, from `message_log`, so only for `keep_log` registrations) and `delete_messages`.
+
 From code: `await bus.queue_depth()` (messages due, per queue, including those being handled; deferred messages and retries waiting for their back-off are not counted) and `await bus.dead_letter_count()`; both take `queue_name=` for a single count. The host's sampler runs this query, which is also a good one for a SQL-based monitoring system:
 
 ```sql
