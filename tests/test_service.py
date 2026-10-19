@@ -101,6 +101,26 @@ async def test_readiness_flips_while_draining(bus, db, prefix):
     assert await count(db, "message_log", queue) == 1
 
 
+async def test_cancelling_serve_drains_too(bus, db, prefix):
+    """Ctrl+C under asyncio.run() arrives as a cancellation of serve(): it drains before it ends."""
+    queue = prefix + "svccancel"
+    await register(bus, registration(queue, "slow_handler"))
+    service = ConsumerService(
+        service_settings(queue, graceful_timeout_seconds=20, api_enabled=False), conftest.REGISTRY
+    )
+    task = asyncio.create_task(service.serve(install_signal_handlers=False))
+    assert await wait_until(lambda: _running(service, task))
+    await bus.send(queue, "msg", payload="1")
+    assert await wait_until(lambda: _calls(queue, ["start"]))
+
+    task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, 30)
+    assert handlers.CALLS[queue] == ["start", "done"] and service.state == "stopped"
+    assert await count(db, "message_log", queue) == 1
+
+
 async def test_shutdown_token_protects_the_admin_endpoints(bus, db, prefix):
     queue = prefix + "svctoken"
     await register(bus, registration(queue, "ok_handler"))
@@ -223,3 +243,9 @@ async def _listening(service) -> bool:
 
 async def _calls(queue: str, expected: list[str]) -> bool:
     return handlers.CALLS[queue] == expected
+
+
+async def _running(service, task) -> bool:
+    if task.done():
+        task.result()
+    return service.state == "running" and service.host.is_listening

@@ -24,3 +24,14 @@ async def forward_handler(context: HandlerContext, message: Message) -> None:
 
 async def failing_handler(context: HandlerContext, message: Message) -> None:
     raise ValueError(message.payload)
+
+
+def build_worker_state() -> dict:
+    """Process pool initializer (HostSettings.subprocess_initializer): runs once per worker process. Build the
+    application's container, pools and clients here; the value is context.state in sub-process handlers."""
+    return {"greeting": "hello from a worker process"}
+
+
+async def report_handler(context: HandlerContext, message: Message) -> None:
+    """A sub-process handler: runs in a worker process, with the initializer's value as context.state."""
+    logger.info("%s: report %s", context.state["greeting"], message.payload)

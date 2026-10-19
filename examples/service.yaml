@@ -1,0 +1,21 @@
+# Settings for examples/service.py. Every key is a ServiceSettings (or HostSettings) field; a PGBUS_-prefixed
+# environment variable overrides it (PGBUS_DSN, PGBUS_API_PORT, PGBUS_QUEUES="a,b", ...). Keep secrets such
+# as the connection string in the environment rather than in this file.
+service_name: example
+queues: [example, reports]
+# dsn: postgresql://user:password@localhost:5432/app      # better: PGBUS_DSN
+# listen_dsn: ...                                         # direct to Postgres if dsn goes through PgBouncer
+
+api_host: 127.0.0.1            # 0.0.0.0 in a container, so the kubelet's probes reach it
+api_port: 8080
+graceful_timeout_seconds: 30   # keep the platform's stop timeout above this
+readiness_max_oldest_age_seconds: 600
+metrics: "off"                 # "prometheus" serves /metrics (pip install pgbus[prometheus])
+# shutdown_token: ...          # better: PGBUS_SHUTDOWN_TOKEN; without one, POST /shutdown is loopback-only
+
+max_workers_per_queue: 2
+max_attempts: 4
+lease_seconds: 60
+handler_timeout_seconds: 3600
+subprocess_pool_size: 2
+subprocess_initializer: examples.handlers.build_worker_state

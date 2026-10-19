@@ -252,7 +252,8 @@ Everything PgBus raises on purpose derives from `PgBusError`: `RegistrationNotFo
 The guides live in the [docs folder](https://github.com/Infinite-Investment-Systems/PgBus/tree/main/docs):
 - [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md): delivery, ordering and duplicate semantics.
 - [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md): running PgBus in production.
-- [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md): upgrading from 0.x.
+- [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md): upgrading from 0.x and between schema versions.
+- [docs/DEPLOYMENT.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DEPLOYMENT.md): running consumers with `pgbus.service` in Kubernetes, docker-compose or systemd.
 - [docs/RELEASING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/RELEASING.md): how releases are made.
 - [docs/DESIGN_REVIEW.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DESIGN_REVIEW.md): the review and roadmap behind 1.0.
 
