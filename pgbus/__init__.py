@@ -1,6 +1,6 @@
 """PgBus: a message bus on PostgreSQL LISTEN/NOTIFY and FOR UPDATE SKIP LOCKED."""
 
-__version__ = "1.0.0a1"
+__version__ = "1.0.0a2"
 
 from pgbus.bus import Bus
 from pgbus.context import HandlerContext

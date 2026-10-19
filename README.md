@@ -12,7 +12,7 @@ Producers send commands, publish events and defer work; hosts consume queues and
 
 <img width="512" height="512" alt="PGBUS_IMAGE" src="https://github.com/user-attachments/assets/620bdf23-c611-42fb-8019-6c773fec76f8" />
 
-> **Status: alpha.** 1.0.0a1 is the first public release. The API and the schema are what 1.0 is meant to be, but they may still change before 1.0.0 on the strength of feedback; pin the exact version and read the [changelog](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md) before upgrading.
+> **Status: alpha.** The current release is 1.0.0a2, the second alpha of 1.0. The API and the schema are what 1.0 is meant to be, but they may still change before 1.0.0 on the strength of feedback; pin the exact version and read the [changelog](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md) before upgrading.
 
 ## Why PgBus
 If your application already keeps its state in PostgreSQL, PgBus gives you queues, events and retries without another broker to run, back up and keep consistent with the database. Its handlers can run inside the transaction that dequeues the message, so the handler's writes, any messages it sends and the removal of the message commit atomically: a crash or an exception never leaves a half-processed message behind, only a message that is attempted again (or, after its last attempt, dead-lettered).
@@ -27,6 +27,8 @@ If your application already keeps its state in PostgreSQL, PgBus gives you queue
 - Handlers registered in code; the database holds routing metadata only.
 - Notifications sent after commit, or not at all (adaptive polling).
 - Metrics hooks with Prometheus and OpenTelemetry adapters, structured log records, and a `pgbus` command for inspection and dead-letter handling.
+- A SQL producer API (`pgbus.send(...)`) for pg_cron jobs, triggers and other languages.
+- A ready-made consumer process (`pgbus.service`) with health, readiness, status and metrics endpoints and a graceful SIGTERM drain, and framework-agnostic admin queries (`pgbus.inspect`).
 - Fully typed (`py.typed`, checked with `mypy --strict`).
 
 ## Requirements
@@ -37,7 +39,7 @@ If your application already keeps its state in PostgreSQL, PgBus gives you queue
 ```bash
 python -m pip install --pre pgbus
 ```
-`--pre` is needed while only alpha releases exist. Extras: `pgbus[prometheus]`, `pgbus[opentelemetry]`. The distribution and the import package are both `pgbus`. Until the first release reaches PyPI, install from a clone with `python -m pip install .`.
+`--pre` is needed while only alpha releases exist. Extras: `pgbus[service]` (the consumer process: starlette, uvicorn, pyyaml), `pgbus[prometheus]`, `pgbus[opentelemetry]`. The distribution and the import package are both `pgbus`. Until the first release reaches PyPI, install from a clone with `python -m pip install .`.
 
 ## Database setup
 ```bash
@@ -113,6 +115,13 @@ async with await Bus.from_connection_string(POSTGRES_URL) as bus:
     await bus.schedule(later, datetime(2030, 1, 1, tzinfo=timezone.utc))
 ```
 Payloads are strings; serialise JSON yourself. A producer can only send to a `(queue_name, message_type)` that a host has registered (`RegistrationNotFound` otherwise).
+
+From SQL (a pg_cron job, a trigger, another language), with the same duplicate prevention and notification:
+```sql
+SELECT pgbus.send('demo', 'print', 'hello from SQL');                     -- the new key, or NULL if deduplicated
+SELECT pgbus.send('demo', 'print', 'later', delay => interval '5 minutes');
+```
+See "Sending from SQL" in [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md#sending-from-sql).
 
 To make a message part of your own transaction, pass your connection and announce it after the commit:
 ```python
@@ -191,6 +200,26 @@ Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60)
 - `await host.start(queue_list=None)` consumes the given queues (default: every queue in the registry) until `await host.stop()`; `run_until_signal()` adds SIGINT/SIGTERM handling.
 - `stop(graceful_timeout=30)` stops pulling, lets running handlers finish for up to `graceful_timeout` seconds, then cancels them; their messages stay queued.
 - `async with Host(...) as host:` stops on exit.
+
+## Running as a service
+`pip install pgbus[service]` adds a ready-made consumer process: a host plus an HTTP API on the same event loop, settings from YAML and `PGBUS_` environment variables, and a graceful drain on SIGTERM.
+
+```python
+from pgbus.service import ConsumerService, ServiceSettings
+
+settings = ServiceSettings.load("service.yaml")   # queues, dsn (or PGBUS_DSN), api_port, graceful_timeout_seconds, ...
+ConsumerService(settings, registry, state_factory=build_container).run()
+```
+
+| Endpoint | |
+|---|---|
+| `GET /health/live` | the host has not failed and its listener is alive |
+| `GET /health/ready` | schema checked, LISTEN established, not draining, optionally no queue's oldest message older than `readiness_max_oldest_age_seconds` |
+| `GET /status` | state, per-queue counts and oldest age, handlers in flight, dead letters |
+| `GET /metrics` | Prometheus, with `metrics: prometheus` |
+| `POST /shutdown`, `POST /registrations/{queue}/{type}/pause\|resume` | loopback only, or with `Authorization: Bearer <shutdown_token>` |
+
+SIGTERM (or `POST /shutdown`) turns readiness off, stops pulling, gives running handlers `graceful_timeout_seconds`, then exits. `await service.serve()` embeds it in an application that owns the event loop. Kubernetes and docker-compose examples: [docs/DEPLOYMENT.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DEPLOYMENT.md); a runnable one: `examples/service.py`.
 
 ## Metrics
 Pass a `pgbus.metrics.Metrics` implementation to `Bus(metrics=...)` (or `Bus.from_connection_string(..., metrics=...)`); a host uses its bus's unless given `Host(metrics=...)`.
