@@ -132,7 +132,7 @@ class PgBus(BasePgBus):
                     self._logger.debug(f'There are no registered queues for topic {topic_name} !')
                     return
 
-                queues_and_types = [(row['queue_name'], row['message_type']) for row in rows]
+                queues_and_types = sorted((row['queue_name'], row['message_type']) for row in rows)
                 async with conn.transaction():
                     for pair in queues_and_types:
                         await self.send(
