@@ -35,6 +35,13 @@ python -c "import importlib.resources as r; print(r.files('infsystems.pgbus') / 
 ```
 This creates the `pgbus` schema and tables (`registration`, `message`, `dead_letter`, `message_log`).
 
+### Optional indexes
+`database/indexes.sql`, next to `setup.sql`, adds two indexes: `pgbus.message(queue_name, priority DESC, key)`, which lets a worker find the next message without sorting the whole queue, and `pgbus.dead_letter(queue_name, captured_at)`. Consider them when queues grow to many thousands of messages. They are optional: nothing applies them automatically and PgBus works without them. The script only adds indexes and is safe to apply on a live database, because it uses `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, which does not block reads or writes:
+```bash
+psql "$POSTGRES_URL" -f infsystems/pgbus/database/indexes.sql
+```
+`CONCURRENTLY` cannot run inside a transaction, so do not pass `--single-transaction`.
+
 ## Core concepts
 - **Registration**: Each queue/message_type pair is stored in `pgbus.registration` and points to a handler function path.
 - **Send**: Enqueue a command to a queue (`send`), optionally with priority and correlation key.
