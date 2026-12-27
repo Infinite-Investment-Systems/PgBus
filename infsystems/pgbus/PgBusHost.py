@@ -81,11 +81,11 @@ class PgBusHost:
             return module
 
         # if the path is to a attribute of a module (func/class/etc)
-        except ImportError:
+        except ImportError as ex:
             filepath, attr_name = path.rsplit('.', 1)
             module = import_module(filepath)
             if not module or not hasattr(module, attr_name):
-                raise ImportError(f'Cannot import "{attr_name}" from "{filepath}"!')
+                raise ImportError(f'Cannot import "{attr_name}" from "{filepath}"!') from ex
             attr = getattr(module, attr_name)
             return attr
 
@@ -209,13 +209,10 @@ class PgBusHost:
 
         if not registration.keep_log:
             return
-        
-
-        
 
         await conn.execute(
-            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, 
-                                            priority, correlation_key, scheduled_at, dequeued_at, processed_at, error) 
+            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload,
+                                            priority, correlation_key, scheduled_at, dequeued_at, processed_at, error)
                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
             message.key, message.queue_name, message.message_type,
             message.payload, message.priority, message.correlation_key, message.scheduled_at,
@@ -234,8 +231,8 @@ class PgBusHost:
                                    error_message: str,
                                    conn: asyncpg.connection.Connection):
         await conn.execute(
-            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, 
-                                        priority, correlation_key, error, scheduled_at, captured_at, dequeued_at) 
+            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload,
+                                        priority, correlation_key, error, scheduled_at, captured_at, dequeued_at)
                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
             message.key, message.queue_name, message.message_type,
             message.payload, message.priority, message.correlation_key,
@@ -277,27 +274,27 @@ class PgBusHost:
         self.status = f'Last pull at: {datetime.datetime.now(datetime.timezone.utc)}'
 
         stmt = """WITH msg AS (
-                SELECT 
+                SELECT
                      m.key
                     ,m.queue_name
                     ,m.message_type
                     ,m.payload
                     ,m.priority
-                    ,m.correlation_key 
-                    ,m.scheduled_at 
+                    ,m.correlation_key
+                    ,m.scheduled_at
                 FROM pgbus.message m
                 INNER JOIN pgbus.registration r
-                ON r.queue_name=m.queue_name AND 
-                    r.message_type=m.message_type  
+                ON r.queue_name=m.queue_name AND
+                    r.message_type=m.message_type
                 WHERE
-                m.queue_name = $1 
+                m.queue_name = $1
                 AND r.is_active = TRUE
                 AND m.scheduled_at <= STATEMENT_TIMESTAMP()
-                ORDER BY m.priority DESC, m.key 
-                FOR UPDATE OF m SKIP LOCKED 
+                ORDER BY m.priority DESC, m.key
+                FOR UPDATE OF m SKIP LOCKED
                 LIMIT 1)
             UPDATE pgbus.message
-            SET dequeued_at = STATEMENT_TIMESTAMP() 
+            SET dequeued_at = STATEMENT_TIMESTAMP()
             FROM msg
             WHERE pgbus.message.key = msg.key
             RETURNING msg.*,STATEMENT_TIMESTAMP()::TIMESTAMP WITHOUT TIME ZONE AS dequeued_at"""
@@ -325,7 +322,7 @@ class PgBusHost:
         async with self._pool_connection() as conn:
             await conn.execute(
                 """INSERT INTO pgbus.registration
-                        (queue_name, message_type, topic_name, description, handler_function, 
+                        (queue_name, message_type, topic_name, description, handler_function,
                         run_as_subprocess, prevent_duplication, keep_log)
                     VALUES($1, $2, $3, $4, $5, $6, $7, $8)
                     ON CONFLICT (queue_name, message_type)
@@ -361,7 +358,7 @@ class PgBusHost:
             return await asyncpg.connect(
                 self._connection_string,
                 statement_cache_size=0,
-                server_settings={'application_name': f"PgBusHost"},
+                server_settings={'application_name': "PgBusHost"},
                 timeout=5,
                 command_timeout=10)
 
@@ -566,7 +563,7 @@ class PgBusHost:
                 await self._sleep_unless_stopping(self._setting.retry_wait_time ** attempt)
                 if self._termination_requested:
                     self._logger.warning('Termination has been requested; message %s stays queued.', message.key)
-                    raise _RetryAbandoned()
+                    raise _RetryAbandoned() from ex
                 continue
 
             await self._add_to_message_log(message, conn)

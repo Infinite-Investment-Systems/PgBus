@@ -5,7 +5,7 @@ import os
 from dotenv import load_dotenv
 from infsystems.pgbus.PgBus import PgBus
 from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import *
+from infsystems.pgbus.bus_model import PgBusRegistration
 
 
 async def main():
@@ -57,7 +57,8 @@ async def main():
 
 
     for i in range(30):
-        await pg_bus.send(queue_name=f'test{"1" if i%2==0 else "2"}', message_type='print', payload=f'message #{i} to be printed by test!')
+        await pg_bus.send(queue_name=f'test{"1" if i%2==0 else "2"}', message_type='print',
+                          payload=f'message #{i} to be printed by test!')
     #     await pg_bus.send(queue_name='test', message_type='print', payload=f'message #{i} to be printed by test2!')
     #     await pg_bus.send(queue_name='test', message_type='sleep', payload=f'{i*1}')
     #     # await pg_bus.send(queue_name='test2', message_type='asleep', payload=f'{i*2}')

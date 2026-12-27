@@ -2,6 +2,8 @@
 import importlib.resources
 import re
 
+import pytest
+
 
 def statements():
     sql = (importlib.resources.files("infsystems.pgbus") / "database" / "indexes.sql").read_text(encoding="utf-8")
@@ -28,6 +30,7 @@ async def test_optional_indexes_apply_twice_and_are_valid(db):
             await db.execute(f"DROP INDEX CONCURRENTLY IF EXISTS pgbus.{name}")
 
 
+@pytest.mark.no_database
 def test_setup_sql_does_not_create_the_optional_indexes():
     setup = (importlib.resources.files("infsystems.pgbus") / "database" / "setup.sql").read_text(encoding="utf-8")
     assert "priority_key_idx" not in setup and "captured_at_idx" not in setup

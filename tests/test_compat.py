@@ -15,6 +15,8 @@ from infsystems.pgbus.PgBusSubProcessFork import PgBusSubProcessFork
 from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage, PgBusRegistration
 from tests import handlers
 
+pytestmark = pytest.mark.no_database
+
 # What `from <module> import *` gave in 0.1.0, imported helpers included, because consumers rely on it.
 STAR_NAMES = {
     "BaseBus": "BasePgBus PgBusMessage abc asyncpg",
@@ -150,7 +152,8 @@ async def test_any_sub_process_exception_surfaces_with_the_child_traceback():
 
 def test_consumer_import_paths():
     from infsystems.pgbus import PgBusHostSettings as FromPackage
-    from infsystems.pgbus.PgBus import PgBus as Bus, PgBusHostSettings as S1, PgBusMessage as M1, PgBusRegistration as R1
+    from infsystems.pgbus.PgBus import PgBus as Bus, PgBusRegistration as R1
+    from infsystems.pgbus.PgBus import PgBusHostSettings as S1, PgBusMessage as M1
     from infsystems.pgbus.PgBusHost import PgBusHost as Host, PgBusHostSettings as S2, PgBusMessage as M2
     from infsystems.pgbus.PgBusSubProcessFork import PgBusHandlerContext as Context
 

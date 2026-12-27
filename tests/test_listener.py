@@ -1,7 +1,11 @@
 """NotificationListener details that need no running host."""
 import asyncio
 
+import pytest
+
 from infsystems.pgbus.pgbus_listener import NotificationListener
+
+pytestmark = pytest.mark.no_database
 
 
 async def test_push_collapses_pending_notifications_per_channel():

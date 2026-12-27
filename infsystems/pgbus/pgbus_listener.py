@@ -209,7 +209,8 @@ class NotificationListener:
                 failed_connect_attempts = 1
                 try:
 
-                    await connection.execute(f"SET application_name TO 'PgBusHost-{'-'.join(queue_per_channel.keys())}'")
+                    channels = "-".join(queue_per_channel.keys())
+                    await connection.execute(f"SET application_name TO 'PgBusHost-{channels}'")
 
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)

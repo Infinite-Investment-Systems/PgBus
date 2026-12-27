@@ -1,0 +1,60 @@
+name: Release
+
+# Publishes to PyPI when a GitHub release is published for a tag v<version>, where <version> must equal
+# infsystems.pgbus.__version__. Uses PyPI trusted publishing: no API token is stored; see docs/RELEASING.md.
+
+on:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build the distributions
+    if: startsWith(github.event.release.tag_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Check that the tag matches infsystems.pgbus.__version__
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(python -c "import ast, pathlib; tree = ast.parse(pathlib.Path('infsystems/pgbus/__init__.py').read_text()); print(next(n.value.value for n in tree.body if isinstance(n, ast.Assign) and any(getattr(t, 'id', None) == '__version__' for t in n.targets)))")
+          echo "tag: $TAG, infsystems.pgbus.__version__: $version"
+          if [ "$TAG" != "v$version" ]; then
+            echo "::error::Tag $TAG does not match infsystems.pgbus.__version__ $version (expected v$version)"
+            exit 1
+          fi
+      - name: Build
+        run: |
+          python -m pip install build twine
+          python -m build
+          twine check --strict dist/*
+      - uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    name: Publish to PyPI
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: pypi
+      url: https://pypi.org/project/pgbus/
+    permissions:
+      id-token: write  # trusted publishing
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+      - uses: pypa/gh-action-pypi-publish@release/v1

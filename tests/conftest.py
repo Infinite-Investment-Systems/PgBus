@@ -1,4 +1,5 @@
-"""Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); otherwise every test is skipped."""
+"""Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); otherwise only the tests
+marked no_database run."""
 import asyncio
 import contextlib
 import os
@@ -28,7 +29,8 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(reason="POSTGRES_URL is not set")
     for item in items:
-        item.add_marker(skip)
+        if item.get_closest_marker("no_database") is None:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session", autouse=True)

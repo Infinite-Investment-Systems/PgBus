@@ -139,14 +139,14 @@ class PgBus(BasePgBus):
         if len(message.key) > 60:
             raise ValueError(f'key {message.key} is longer than 60 characters!')
 
-        stmt = f"""INSERT INTO pgbus.message(
-                   key 
+        stmt = """INSERT INTO pgbus.message(
+                   key
                   ,queue_name
                   ,payload
                   ,message_type
                   ,priority
                   ,correlation_key
-                  ,scheduled_at) 
+                  ,scheduled_at)
                 VALUES($1, $2, $3, $4, $5, $6
                   ,STATEMENT_TIMESTAMP() + ($7 * interval '1 minute') ) """
         await conn.fetchval(stmt,
@@ -280,7 +280,7 @@ class PgBus(BasePgBus):
 
     async def build_registration_map(self, conn: asyncpg.connection.Connection | None = None):
         """Reload the registration cache, on `conn` when given, otherwise on a pool connection."""
-        stmt = f"""SELECT *
+        stmt = """SELECT *
                 FROM pgbus.registration"""
         if conn is None:
             async with self.connection() as pooled:
@@ -318,9 +318,9 @@ class PgBus(BasePgBus):
             defer_time_check = ' AND scheduled_at > STATEMENT_TIMESTAMP()'
 
         stmt = f"""SELECT 1
-                    FROM pgbus.message 
+                    FROM pgbus.message
                     WHERE queue_name = $1
-                    AND payload = $2 
+                    AND payload = $2
                     AND message_type = $3 {defer_time_check}
                     LIMIT 1"""
         row = await conn.fetchrow(stmt, queue_name, payload, message_type)

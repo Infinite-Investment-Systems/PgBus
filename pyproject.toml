@@ -13,6 +13,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Infinite Investment Systems" }]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -37,10 +38,13 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "coloredlogs",
+    "ruff>=0.15",
 ]
 
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
+Changelog = "https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Infinite-Investment-Systems/PgBus/issues"
 
 [tool.setuptools.dynamic]
 version = { attr = "infsystems.pgbus.__version__" }
@@ -57,3 +61,11 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["no_database: runs without POSTGRES_URL (every other test is skipped when it is unset)"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "ASYNC"]

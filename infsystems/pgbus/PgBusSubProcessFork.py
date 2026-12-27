@@ -89,7 +89,7 @@ class PgBusSubProcessFork:
             result: SubProcessResult | None = None
             try:
                 result = result_queue.get(timeout=1)
-            except (Exception,):
+            except Exception:
                 pass
             finally:
                 self._deplete_queue(result_queue)

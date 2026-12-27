@@ -1,6 +1,7 @@
-include README.md
-include LICENSE
-include THIRD_PARTY_NOTICES.md
+# The wheel takes its files from pyproject.toml (packages and package-data); this file adds what the sdist
+# carries besides the package: the documentation and the tests.
+include README.md LICENSE THIRD_PARTY_NOTICES.md CHANGELOG.md CONTRIBUTING.md SECURITY.md CODE_OF_CONDUCT.md
+recursive-include docs *.md
 recursive-include infsystems/pgbus/database *.sql
-recursive-exclude * __pycache__
-recursive-exclude * *.py[co]
+graft tests
+global-exclude __pycache__ *.py[co]
