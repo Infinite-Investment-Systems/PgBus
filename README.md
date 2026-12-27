@@ -175,7 +175,7 @@ Pass a `PgBusHostSettings` to `PgBusHost(setting=...)`:
 | `pool_acquire_timeout_seconds` | none | Opt-in. How long the host waits for a pool connection before raising `PoolAcquireTimeoutError`. |
 | `handler_object_cached_duration` | 0 | Unused; accepted for compatibility. |
 
-Each setting can also come from an environment variable of the same name, without a prefix and in any case, for example `RETRY_COUNT=5`. Values passed in code win.
+Each setting can also come from an environment variable of the same name, without a prefix and in any case, for example `RETRY_COUNT=5`. Values passed in code win. An explicit `None` means the default, except that `retry_count=None` means no retries.
 
 ## Operational notes
 - The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.

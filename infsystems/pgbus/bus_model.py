@@ -1,4 +1,4 @@
-from pydantic import BaseModel, Field, StringConstraints,ConfigDict
+from pydantic import BaseModel, Field, StringConstraints, ConfigDict, ValidationInfo, field_validator
 from typing_extensions import Annotated
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import datetime
@@ -45,6 +45,11 @@ class PgBusRegistration(BaseModel):
     updated_at: datetime.datetime|None = None
     keep_log: bool|None = Field(default=False)
 
+    @field_validator('run_as_subprocess', 'is_active', 'prevent_duplication', 'keep_log', mode='before')
+    @classmethod
+    def _none_means_default(cls, value, info: ValidationInfo):
+        return cls.model_fields[info.field_name].default if value is None else value
+
 
 class PgBusHostSettings(BaseSettings):
     retry_count: int = Field(default=3)
@@ -63,6 +68,17 @@ class PgBusHostSettings(BaseSettings):
     model_config = SettingsConfigDict(env_file_encoding='utf-8',
                                       env_prefix="",
                                       case_sensitive=False)
+
+    @field_validator('retry_count', mode='before')
+    @classmethod
+    def _no_retry_count_means_no_retries(cls, value):
+        return 0 if value is None else value
+
+    @field_validator('retry_wait_time', 'timeout_in_minutes', 'handler_object_cached_duration',
+                     'max_workers_per_queue', mode='before')
+    @classmethod
+    def _none_means_default(cls, value, info: ValidationInfo):
+        return cls.model_fields[info.field_name].default if value is None else value
 
 
 class NoRetryException(Exception):

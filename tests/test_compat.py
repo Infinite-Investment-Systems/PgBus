@@ -193,3 +193,22 @@ def test_package_attributes_that_are_modules_stay_modules():
 def test_version():
     import infsystems.pgbus
     assert infsystems.pgbus.__version__ == "0.1.1"
+
+
+def test_none_means_the_default():
+    """Configuration may hold explicit nulls. A null retry_count has always meant no retries."""
+    settings = PgBusHostSettings(retry_count=None, retry_wait_time=None, timeout_in_minutes=None,
+                                 handler_object_cached_duration=None, max_workers_per_queue=None)
+    assert settings.model_dump() == PgBusHostSettings().model_dump() | {"retry_count": 0}
+
+    reg = PgBusRegistration(queue_name="q", message_type="m", handler_function="h", run_as_subprocess=None,
+                            is_active=None, prevent_duplication=None, keep_log=None)
+    assert reg == PgBusRegistration(queue_name="q", message_type="m", handler_function="h")
+
+
+def test_none_is_accepted_by_settings_subclasses():
+    class ConsumerSettings(PgBusHostSettings):
+        queue_names: list[str]
+
+    settings = ConsumerSettings(queue_names=["q"], timeout_in_minutes=None)
+    assert (settings.timeout_in_minutes, settings.queue_names) == (1, ["q"])
