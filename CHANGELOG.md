@@ -17,6 +17,7 @@ Message handling:
 - `NoRetryException` raised in a sub-process handler is no longer retried. There were two unrelated classes of that name; now there is one, importable from every former location and from `infsystems.pgbus.bus_exceptions`.
 - A message sent while a worker was about to exit, or while the host was starting or reconnecting, no longer waits for the next poll.
 - Concurrent sends or deferrals of one payload to a queue with `prevent_duplication` insert exactly one message. The duplicate check and the insert were not atomic.
+- A message whose registration is deleted while it is being handled is dead-lettered. It used to stay in `pgbus.message` for good.
 - Dead letters keep the key of the original message instead of getting a new one.
 - `move_from_dead_letter()` notifies the hosts, so requeued messages are handled at once; it accepts dead letters whose `scheduled_at` is NULL; and it no longer deletes a dead letter that was captured while the move was running.
 
@@ -29,6 +30,7 @@ Host and connections:
 - An error while returning a connection to the pool no longer hides the error that came before it.
 - `send()`, `publish()` and `defer()` return their connection to the pool instead of closing it.
 - A worker uses a single pool connection, including for registration lookups, and workers start on demand, one per wake-up, up to `max_workers_per_queue`.
+- A queue name that contains a quote no longer breaks the listener.
 - An exception that ends a worker is logged with the name of its queue.
 - Notifications no longer pile up in memory while all workers are busy.
 
@@ -43,6 +45,7 @@ Packaging and logging:
 
 ### Added
 
+- Settings and the flags of `PgBusRegistration` accept `None`, for configuration with explicit nulls: the default, or no retries for `retry_count`.
 - `context.send()`, `context.publish()` and `context.defer()` run on the handler's shared connection.
 - `PgBusHost.run_until_signal()`, `aclose()` and `async with PgBusHost(...)`.
 - Opt-in settings: `handler_timeout_seconds` limits one handler attempt, and `pool_acquire_timeout_seconds` (`acquire_timeout` on `PgBus`) limits the wait for a pool connection. Both are off by default.

@@ -111,7 +111,11 @@ class PgBusSubProcessFork:
             # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
             # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
             if exit_code != 0:
-                raise RuntimeError(f'Sub-process {process.name} exited with code {exit_code}')
+                raise RuntimeError(
+                    f'Sub-process {process.name} exited with code {exit_code} without reporting an exception. A '
+                    f'negative code is the signal that killed it (-9 is SIGKILL, which the out-of-memory killer '
+                    f'sends). With a positive code it ended on its own; a traceback, if any, is in the standard '
+                    f'error of the host.')
 
     @staticmethod
     def _deplete_queue(queue: multiprocessing.Queue):

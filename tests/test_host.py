@@ -341,3 +341,37 @@ async def test_notification_while_exiting_worker_releases_its_connection_is_not_
 
     assert raced
     assert handlers.CALLS[queue] == ["first", "second"]
+
+
+async def test_message_whose_registration_disappears_is_dead_lettered(bus, db, prefix, settings):
+    """A registration deleted while its message is in flight must not strand the message."""
+    queue = prefix + "vanish"
+    await register(bus, registration(queue, "ok_handler"))
+
+    async with running_host(bus, db, [queue], settings) as host:
+        original_pull = host._pull_and_lock
+
+        async def pull_then_unregister(queue_name, conn):
+            message = await original_pull(queue_name, conn)
+            if message is not None:
+                await db.execute("DELETE FROM pgbus.registration WHERE queue_name = $1", queue)
+                bus.registration_map.clear()
+            return message
+
+        host._pull_and_lock = pull_then_unregister
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "dead_letter", queue), timeout=5)
+
+    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    assert "is not registered" in error
+    assert await count(db, "message", queue) == 0
+    assert await count(db, "message_log", queue) == 0
+
+
+async def test_queue_name_with_quotes_works(bus, db, prefix, settings):
+    queue = prefix + "client's \"files\""
+    await register(bus, registration(queue, "ok_handler"))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="x")
+        assert await wait_until(lambda: count(db, "message_log", queue))

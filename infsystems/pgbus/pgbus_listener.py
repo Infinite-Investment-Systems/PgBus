@@ -208,8 +208,8 @@ class NotificationListener:
                 connection = await self._connect()
                 try:
 
-                    channels = "-".join(queue_per_channel.keys())
-                    await connection.execute(f"SET application_name TO 'PgBusHost-{channels}'")
+                    await connection.execute("SELECT set_config('application_name', $1, false)",
+                                             f"PgBusHost-{'-'.join(queue_per_channel.keys())}")
 
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)

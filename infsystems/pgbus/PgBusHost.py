@@ -205,7 +205,12 @@ class PgBusHost:
                                   conn: asyncpg.connection.Connection,
                                   error_message: str|None = None):
 
-        registration = await self._get_registration_for_message(message, conn)
+        try:
+            registration = await self._get_registration_for_message(message, conn)
+        except NoRetryException:
+            # Its registration was deleted while it was in flight. Nothing asks for a log then, and raising here
+            # would undo the dead letter that is being written for that reason.
+            return
 
         if not registration.keep_log:
             return
