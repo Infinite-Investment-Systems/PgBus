@@ -3,6 +3,8 @@
 Date: 2026-10-16
 Scope: everything under `infsystems/pgbus/`, `database/setup.sql`, packaging files, README, and the root test scripts, as of commit `adba3ab`.
 
+> **Status.** Release 0.1.1 ships Phases 0 and 1 of the roadmap below, plus three backports that need no schema change: dead letters keep their original key and requeueing them notifies the hosts (most of P1-6), the duplicate check no longer races (the correctness half of P1-5, with an advisory lock), and the P1-7 indexes on `message` and `dead_letter` are available as an optional script. It makes no breaking change, so three points of Phases 0 and 1 differ from the text: settings keep reading unprefixed environment variables (P1-10), an undersized pool is a warning and the acquire timeout is opt-in (P0-10), and the sub-process child still calls `load_dotenv()` (P1-8). The remaining phases, and the breaking 1.0 decisions below, are deferred to a future major version, developed on branch `release/1.0.0a2`.
+
 ## 1. Context
 
 PgBus is a PostgreSQL-backed message bus (commands via `send`, events via `publish`, scheduled work via `defer`) that uses `LISTEN/NOTIFY` for wake-ups and `SELECT ... FOR UPDATE SKIP LOCKED` for exclusive dequeue. It was extracted from a private repo and is about to be open-sourced.
@@ -197,16 +199,14 @@ Phases are ordered so that each one leaves the repo releasable. P0 items land in
 
 ### Phase 1: consumer-loop correctness
 
-Status: done (2026-10-16). Each bullet names the commit that delivered it.
-
-- Done (`5e03576`): savepoint per handler attempt; bookkeeping always on a usable transaction (P0-1). A handler that swallows a DB error counts as a failed attempt; a retry abandoned by `stop()` rolls back instead of committing the dequeue.
-- Done (`045c93a`): single `NoRetryException`; structured subprocess result (`SubProcessResult`, re-raised as `NoRetryException` or `SubProcessHandlerError`) (P0-2).
-- Done (`661b868`): wake-pending flag per queue, collapse in the listener push callback, `LISTEN`-before-drain (P1-2, P1-15). The listener also signals readiness and wakes every queue after a reconnect.
-- Done (`0695cf5`): proper `stop(graceful_timeout)`, graceful drain, `run_until_signal()`, async context manager, termination gate on worker launch (P0-11). A cancelled sub-process attempt kills its child.
-- Done (`7fcdf60`): handler timeout, `handler_timeout_seconds`, for in-process and sub-process handlers (P1-1, timeout part only; retry rescheduling and leased mode stay in Phase 2).
-- Done (`c4bb3c5`): `context.send/publish/defer` bound to the shared connection; pool-size validation in `start()` and acquire timeout (`PoolAcquireTimeoutError`); the worker connection threaded through registration lookups (P0-10).
-- Done (`855e867`): one worker per wake-up with sibling spawning (P1-16).
-- Done: integration tests for each of the above against a real Postgres (see section 5), in `tests/test_host.py`, `tests/test_shutdown.py`, `tests/test_timeout.py`, `tests/test_pool.py` and `tests/test_listener.py`; `tests/test_known_issues.py` is gone because both of its xfails now pass.
+- Savepoint per handler attempt; bookkeeping always on a usable transaction (P0-1).
+- Single `NoRetryException`; structured subprocess result (P0-2).
+- Wake-pending flag per queue, collapse in the listener push callback, `LISTEN`-before-drain (P1-2, P1-15).
+- Proper `stop()`, graceful drain, signal helpers, async context manager, termination gate on worker launch (P0-11).
+- Handler timeout (P1-1).
+- Bound `context.send/publish/defer` to the shared connection; pool-size validation and acquire timeout; thread the worker connection through registration lookups (P0-10).
+- One worker per wake-up with sibling spawning (P1-16).
+- Integration tests for each of the above against a real Postgres (see section 5).
 
 ### Phase 2: 1.0 API and schema
 
