@@ -146,3 +146,47 @@ async def test_any_sub_process_exception_surfaces_with_the_child_traceback():
     assert "Traceback (most recent call last)" in text
     assert "in sub_unpicklable_handler" in text
     assert "UnpicklableError: cannot cross the process boundary" in text
+
+
+def test_consumer_import_paths():
+    from infsystems.pgbus import PgBusHostSettings as FromPackage
+    from infsystems.pgbus.PgBus import PgBus as Bus, PgBusHostSettings as S1, PgBusMessage as M1, PgBusRegistration as R1
+    from infsystems.pgbus.PgBusHost import PgBusHost as Host, PgBusHostSettings as S2, PgBusMessage as M2
+    from infsystems.pgbus.PgBusSubProcessFork import PgBusHandlerContext as Context
+
+    assert (Bus, Host, Context, R1) == (PgBus, PgBusHost, PgBusHandlerContext, PgBusRegistration)
+    assert S1 is S2 is FromPackage is PgBusHostSettings
+    assert M1 is M2 is PgBusMessage
+
+
+def test_there_is_one_no_retry_exception():
+    from infsystems.pgbus import NoRetryException as from_package
+    from infsystems.pgbus.PgBusHost import NoRetryException as from_host
+    from infsystems.pgbus.PgBusSubProcessFork import NoRetryException as from_sub_process
+    from infsystems.pgbus.bus_exceptions import NoRetryException as from_bus_exceptions
+    from infsystems.pgbus.bus_model import NoRetryException as from_bus_model
+
+    assert from_package is from_host is from_sub_process is from_bus_exceptions is from_bus_model
+
+
+@pytest.mark.parametrize("module", ["", ".bus_exceptions", *(f".{m}" for m in STAR_NAMES)])
+def test_every_name_in_all_exists(module):
+    imported = importlib.import_module("infsystems.pgbus" + module)
+    assert [name for name in imported.__all__ if not hasattr(imported, name)] == []
+    assert len(set(imported.__all__)) == len(imported.__all__)
+
+
+def test_package_attributes_that_are_modules_stay_modules():
+    """In 0.1.0 `from infsystems.pgbus import PgBus` gave the module; exporting the class would shadow it."""
+    from infsystems.pgbus import PgBus as bus_module, PgBusHandlerContext as context_module
+    from infsystems.pgbus import PgBusHost as host_module, PgBusSubProcessFork as fork_module
+
+    assert bus_module.PgBus is PgBus
+    assert host_module.PgBusHost is PgBusHost
+    assert context_module.PgBusHandlerContext is PgBusHandlerContext
+    assert fork_module.PgBusSubProcessFork is PgBusSubProcessFork
+
+
+def test_version():
+    import infsystems.pgbus
+    assert infsystems.pgbus.__version__ == "0.1.1"

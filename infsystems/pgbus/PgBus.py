@@ -5,8 +5,14 @@ import logging
 import logging.handlers
 import asyncpg
 from typing import AsyncIterator
-from infsystems.pgbus.bus_model import PgBusRegistration, PgBusMessage, PoolAcquireTimeoutError
+from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage, PgBusRegistration, PoolAcquireTimeoutError
 from infsystems.pgbus.BaseBus import BasePgBus
+
+__all__ = [
+    "BasePgBus", "PgBus", "PgBusHostSettings", "PgBusMessage", "PgBusRegistration", "PoolAcquireTimeoutError",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "asyncpg", "logging", "uuid6",
+]
 
 _DEFAULT = object()
 

@@ -3,6 +3,13 @@ from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage
 from infsystems.pgbus.BaseBus import BasePgBus
 import asyncpg
 
+__all__ = [
+    "BasePgBus", "PgBusHandlerContext", "PgBusHostSettings", "PgBusMessage",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "asyncpg",
+]
+
+
 class PgBusHandlerContext:
     """
     An instance of this class will be created and sent to messaging processing functions, so that they can

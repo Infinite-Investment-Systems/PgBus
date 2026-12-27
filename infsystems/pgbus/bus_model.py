@@ -3,6 +3,14 @@ from typing_extensions import Annotated
 from pydantic_settings import BaseSettings, SettingsConfigDict
 import datetime
 
+__all__ = [
+    "HandlerTimeoutError", "NoRetryException", "PgBusHostSettings", "PgBusMessage", "PgBusRegistration",
+    "PoolAcquireTimeoutError",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Annotated", "BaseModel", "BaseSettings", "ConfigDict", "Field", "SettingsConfigDict", "StringConstraints",
+    "datetime",
+]
+
 
 class PgBusMessage(BaseModel):
     """

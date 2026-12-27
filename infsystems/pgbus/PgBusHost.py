@@ -12,7 +12,7 @@ import datetime
 import inspect
 import contextlib
 import asyncpg
-import gc  # noqa: F401 - unused here, importable from this module since 0.1.0
+import gc
 import uuid6
 import signal
 import sys
@@ -24,9 +24,18 @@ else:
     from asyncio import timeout as _timeout
 
 try:
-    import psutil  # noqa: F401 - unused here, importable from this module since 0.1.0
+    import psutil  # unused here, but importable from this module since 0.1.0
 except ImportError:
     psutil = None
+
+__all__ = [
+    "HandlerTimeoutError", "NoRetryException", "PgBus", "PgBusHandlerContext", "PgBusHost", "PgBusHostSettings",
+    "PgBusMessage", "PgBusRegistration", "PgBusSubProcessFork",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "asyncio", "asyncpg", "contextlib", "datetime", "gc", "import_module", "inspect", "logging",
+    "pgbus_listener", "psutil", "traceback", "uuid6",
+]
+
 
 class PgBusHost:
     def __init__(self,

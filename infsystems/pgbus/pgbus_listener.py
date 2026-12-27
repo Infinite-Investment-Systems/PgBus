@@ -39,6 +39,14 @@ if sys.version_info < (3, 11, 0):
 else:
     from asyncio import timeout  # type: ignore
 
+__all__ = [
+    "ConnectFunc", "ListenPolicy", "NO_TIMEOUT", "Notification", "NotificationHandler", "NotificationListener",
+    "NotificationOrTimeout", "Timeout",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "Callable", "Coroutine", "Dict", "List", "Optional", "Set", "Union", "asyncio", "asyncpg",
+    "contextlib", "dataclasses", "enum", "logger", "logging", "random", "sys", "timeout",
+]
+
 logger = logging.getLogger(__name__)
 
 
