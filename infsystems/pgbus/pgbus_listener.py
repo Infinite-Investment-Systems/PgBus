@@ -206,7 +206,6 @@ class NotificationListener:
         while True:
             try:
                 connection = await self._connect()
-                failed_connect_attempts = 1
                 try:
 
                     channels = "-".join(queue_per_channel.keys())
@@ -219,6 +218,8 @@ class NotificationListener:
                             # Anything sent while the connection was down produced no notification here.
                             push(None, None, channel, None)
                     connected_before = True
+                    # Only now: a connection that opens but cannot listen still counts as a failed attempt.
+                    failed_connect_attempts = 1
                     if ready is not None:
                         ready.set()
 

@@ -24,7 +24,9 @@ Host and connections:
 
 - `stop()` stops the host: the listener closes, `start()` returns, and no worker starts afterwards. Running handlers get `graceful_timeout` seconds (default 30) to finish before they are cancelled; 0.1.0 cancelled them at once, which `stop(graceful_timeout=0)` still does.
 - The listener reconnects for as long as it takes. It gave up after ten attempts and took the host down.
-- The listener notices a silently dropped connection, by sending a query periodically.
+- The listener notices a silently dropped connection, by sending a query periodically. It keeps backing off when it can connect but not listen.
+- Pool connections made by `PgBus.from_connection_string()` use TCP keepalive, so a worker no longer hangs on a server that vanished. Pass `init=enable_tcp_keepalive` from `infsystems.pgbus.tcp_keepalive` for a pool of your own.
+- An error while returning a connection to the pool no longer hides the error that came before it.
 - `send()`, `publish()` and `defer()` return their connection to the pool instead of closing it.
 - A worker uses a single pool connection, including for registration lookups, and workers start on demand, one per wake-up, up to `max_workers_per_queue`.
 - An exception that ends a worker is logged with the name of its queue.

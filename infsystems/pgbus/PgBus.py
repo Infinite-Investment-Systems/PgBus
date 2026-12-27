@@ -7,6 +7,7 @@ import asyncpg
 from typing import AsyncIterator
 from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusMessage, PgBusRegistration, PoolAcquireTimeoutError
 from infsystems.pgbus.BaseBus import BasePgBus
+from infsystems.pgbus.tcp_keepalive import enable_tcp_keepalive
 
 __all__ = [
     "BasePgBus", "PgBus", "PgBusHostSettings", "PgBusMessage", "PgBusRegistration", "PoolAcquireTimeoutError",
@@ -55,11 +56,33 @@ class PgBus(BasePgBus):
     @contextlib.asynccontextmanager
     async def connection(self, timeout: float | None = _DEFAULT) -> AsyncIterator[asyncpg.connection.Connection]:
         """`async with bus.connection() as conn:` acquires with the acquire timeout and releases afterwards."""
+        async with self._pooled_connection(timeout) as conn:
+            yield conn
+
+    @contextlib.asynccontextmanager
+    async def _pooled_connection(self, timeout: float | None = _DEFAULT
+                                 ) -> AsyncIterator[asyncpg.connection.Connection]:
         conn = await self.acquire(timeout)
         try:
             yield conn
-        finally:
-            await self.pool.release(conn)
+        except BaseException:
+            # The block's error is the one the caller needs; a failing release must not replace it.
+            try:
+                await self.pool.release(conn)
+            except Exception:
+                self._logger.exception('Could not return a connection to the pool after an error')
+            raise
+        await self.pool.release(conn)
+
+    @contextlib.asynccontextmanager
+    async def _connection_or_pooled(self, conn: asyncpg.connection.Connection | None
+                                    ) -> AsyncIterator[asyncpg.connection.Connection]:
+        """The caller's connection, left open, or a pooled one for the block."""
+        if conn:
+            yield conn
+        else:
+            async with self._pooled_connection() as pooled:
+                yield pooled
 
     @classmethod
     async def from_connection_string(cls,
@@ -84,7 +107,8 @@ class PgBus(BasePgBus):
                                          statement_cache_size=0,
                                          server_settings={'application_name': f'{pool_name}'},
                                          min_size=min_pool_size,
-                                         max_size=max_pool_size)
+                                         max_size=max_pool_size,
+                                         init=enable_tcp_keepalive)
         # Set after construction: a subclass written for 0.1.0 may define __init__(self, pg_pool) only.
         self = cls(pg_pool=pool)
         self.acquire_timeout = acquire_timeout
@@ -98,35 +122,30 @@ class PgBus(BasePgBus):
                       conn: asyncpg.connection.Connection|None = None
                       ) -> None:
 
-        needs_new_conn = not conn
-        if needs_new_conn:
-            conn = await self.acquire()
-        try:
-            stmt = """SELECT queue_name, message_type
-                        FROM pgbus.registration
-                        WHERE topic_name=$1"""
-            rows = await conn.fetch(stmt, topic_name)
-            if not rows:
-                self._logger.debug(f'There are no registered queues for topic {topic_name} !')
-                return
+        async with self._connection_or_pooled(conn) as conn:
+            try:
+                stmt = """SELECT queue_name, message_type
+                            FROM pgbus.registration
+                            WHERE topic_name=$1"""
+                rows = await conn.fetch(stmt, topic_name)
+                if not rows:
+                    self._logger.debug(f'There are no registered queues for topic {topic_name} !')
+                    return
 
-            queues_and_types = [(row['queue_name'], row['message_type']) for row in rows]
-            async with conn.transaction():
-                for pair in queues_and_types:
-                    await self.send(
-                        queue_name=pair[0],
-                        message_type=pair[1],
-                        payload=payload,
-                        priority=priority,
-                        correlation_key=correlation_key,
-                        conn=conn)
+                queues_and_types = [(row['queue_name'], row['message_type']) for row in rows]
+                async with conn.transaction():
+                    for pair in queues_and_types:
+                        await self.send(
+                            queue_name=pair[0],
+                            message_type=pair[1],
+                            payload=payload,
+                            priority=priority,
+                            correlation_key=correlation_key,
+                            conn=conn)
 
-        except Exception as ex:
-            self._logger.exception(ex)
-            raise RuntimeError(f"Failed to publish the message to topic {topic_name}!") from ex
-        finally:
-            if needs_new_conn and conn:
-                await self.pool.release(conn)
+            except Exception as ex:
+                self._logger.exception(ex)
+                raise RuntimeError(f"Failed to publish the message to topic {topic_name}!") from ex
 
     async def _insert_message(self,
                               message: PgBusMessage,
@@ -176,101 +195,85 @@ class PgBus(BasePgBus):
     async def send(self, queue_name: str, message_type: str, payload: str, priority: int|None = 0,
                    correlation_key: str|None = None,
                    conn: asyncpg.connection.Connection|None = None) -> bool:
-        needs_new_conn = not conn
-        if needs_new_conn:
-            conn = await self.acquire()
-
-        # Look the registration up on the same connection, so a send never holds two pool connections.
-        try:
+        async with self._connection_or_pooled(conn) as conn:
+            # Look the registration up on the same connection, so a send never holds two pool connections.
             reg = await self._get_registration(queue_name, message_type, conn)
-        except BaseException:
-            if needs_new_conn:
-                await self.pool.release(conn)
-            raise
 
-        if not reg.is_active:
-            self._logger.warning(f'message_type of {reg.message_type} for {reg.queue_name} queue is not active!')
+            if not reg.is_active:
+                self._logger.warning(f'message_type of {reg.message_type} for {reg.queue_name} queue is not active!')
 
-        try:
-            async with conn.transaction():
-                if reg.prevent_duplication:
-                    await self._lock_payload(queue_name, message_type, payload, conn)
-                    if await self._find_duplicates(
-                            queue_name=queue_name,
-                            payload=payload,
-                            message_type=message_type,
-                            conn=conn,
-                            for_deferral=False):
-                        self._logger.warning(f'Found existing duplicated messages in queue '
-                                             f'{message_type}@{queue_name} with the same payload!')
-                        return False
+            try:
+                async with conn.transaction():
+                    if reg.prevent_duplication:
+                        await self._lock_payload(queue_name, message_type, payload, conn)
+                        if await self._find_duplicates(
+                                queue_name=queue_name,
+                                payload=payload,
+                                message_type=message_type,
+                                conn=conn,
+                                for_deferral=False):
+                            self._logger.warning(f'Found existing duplicated messages in queue '
+                                                 f'{message_type}@{queue_name} with the same payload!')
+                            return False
 
-                message = PgBusMessage(
-                    key=str(uuid6.uuid7()),
-                    queue_name=queue_name,
-                    message_type=message_type,
-                    payload=payload,
-                    priority=priority,
-                    correlation_key=correlation_key)
+                    message = PgBusMessage(
+                        key=str(uuid6.uuid7()),
+                        queue_name=queue_name,
+                        message_type=message_type,
+                        payload=payload,
+                        priority=priority,
+                        correlation_key=correlation_key)
 
-                self._logger.debug(f'Sending {message.model_dump_json()}')
+                    self._logger.debug(f'Sending {message.model_dump_json()}')
 
-                stmt = "SELECT pg_notify($1, $2);"
-                await conn.fetchval(stmt, queue_name, message.key)
-                await self._insert_message(message=message, conn=conn, minutes_in_future=0)
+                    stmt = "SELECT pg_notify($1, $2);"
+                    await conn.fetchval(stmt, queue_name, message.key)
+                    await self._insert_message(message=message, conn=conn, minutes_in_future=0)
 
-                self._logger.debug("Inserted message %s into %s", message.key, queue_name)
+                    self._logger.debug("Inserted message %s into %s", message.key, queue_name)
 
-            return True
+                return True
 
-        except Exception as ex:
-            self._logger.exception(ex)
-            raise RuntimeError("Failed to enqueue the message!") from ex
-        finally:
-            if needs_new_conn and conn:
-                await self.pool.release(conn)
+            except Exception as ex:
+                self._logger.exception(ex)
+                raise RuntimeError("Failed to enqueue the message!") from ex
 
     # @with_optional_connection()
     async def defer(self,
                     message: PgBusMessage,
                     minutes_in_future: int,
                     conn: asyncpg.connection.Connection = None) -> bool:
-        needs_new_conn = not conn
-        if needs_new_conn:
-            conn = await self.acquire()
-        try:
-            async with conn.transaction():
+        async with self._connection_or_pooled(conn) as conn:
+            try:
+                async with conn.transaction():
 
-                reg = await self._get_registration(message.queue_name, message.message_type, conn)
+                    reg = await self._get_registration(message.queue_name, message.message_type, conn)
 
-                if reg.prevent_duplication:
-                    await self._lock_payload(message.queue_name, message.message_type, message.payload, conn)
-                    if await self._find_duplicates(
-                            queue_name=message.queue_name,
-                            payload=message.payload,
-                            message_type=message.message_type,
-                            conn=conn,
-                            for_deferral=True):
-                        self._logger.debug(
-                            "Message %s@%s has already been deferred", message.message_type, message.queue_name)
-                        return False
+                    if reg.prevent_duplication:
+                        await self._lock_payload(message.queue_name, message.message_type, message.payload, conn)
+                        if await self._find_duplicates(
+                                queue_name=message.queue_name,
+                                payload=message.payload,
+                                message_type=message.message_type,
+                                conn=conn,
+                                for_deferral=True):
+                            self._logger.debug(
+                                "Message %s@%s has already been deferred", message.message_type, message.queue_name)
+                            return False
 
-                message_copy = message.model_copy(deep=True)
-                message_copy.key = str(uuid6.uuid7())
-                await self._insert_message(
-                    message=message_copy,
-                    conn=conn,
-                    minutes_in_future=minutes_in_future)
+                    message_copy = message.model_copy(deep=True)
+                    message_copy.key = str(uuid6.uuid7())
+                    await self._insert_message(
+                        message=message_copy,
+                        conn=conn,
+                        minutes_in_future=minutes_in_future)
 
-                self._logger.debug(
-                    "Message %s@%s has been deferred by %s minutes",
-                    message.message_type, message_copy.queue_name, minutes_in_future)
-        except Exception as ex:
-            self._logger.exception(ex)
-            raise RuntimeError("Failed to defer the message!") from ex
-        finally:
-            if needs_new_conn and conn:
-                await self.pool.release(conn)
+                    self._logger.debug(
+                        "Message %s@%s has been deferred by %s minutes",
+                        message.message_type, message_copy.queue_name, minutes_in_future)
+            except Exception as ex:
+                self._logger.exception(ex)
+                raise RuntimeError("Failed to defer the message!") from ex
 
         return True
 

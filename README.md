@@ -156,6 +156,8 @@ await bus.defer(msg, minutes_in_future=5)
 ## Pool sizing
 Every worker holds one connection from the bus pool for as long as it runs, so the pool's `max_size` should be larger than `len(queues) * max_workers_per_queue`, with more headroom when the same pool also serves sends outside handlers. `start()` logs a warning when it is not: with every worker busy, a handler that calls `context.bus` without `conn=` would wait for a connection that is never released. The listener uses its own connection outside the pool.
 
+`PgBus.from_connection_string()` turns on TCP keepalive for its connections, so a worker does not hang on a server that vanished without closing the connection. If you create the pool yourself, pass `init=enable_tcp_keepalive` (from `infsystems.pgbus.tcp_keepalive`) to `asyncpg.create_pool()`.
+
 Workers start on demand: a notification or poll starts one worker, and a worker that finds a message starts another while the queue's limit allows, so idle queues hold no connections.
 
 By default a call waits for a free connection forever. To get a `PoolAcquireTimeoutError` instead, set `acquire_timeout` (seconds) on `PgBus(...)` or `PgBus.from_connection_string(...)`, and `pool_acquire_timeout_seconds` for the host.
