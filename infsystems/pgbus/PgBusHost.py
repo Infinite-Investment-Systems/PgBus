@@ -237,7 +237,7 @@ class PgBusHost:
             """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, 
                                         priority, correlation_key, error, scheduled_at, captured_at, dequeued_at) 
                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
-            str(uuid6.uuid7()), message.queue_name, message.message_type,
+            message.key, message.queue_name, message.message_type,
             message.payload, message.priority, message.correlation_key,
             error_message, message.scheduled_at, message.dequeued_at)
         self._logger.warning(
@@ -249,21 +249,26 @@ class PgBusHost:
     async def move_from_dead_letter(self,
                                     queue_name: str | None,
                                     message_type: str | None):
+        """Requeue the dead letters of a queue and message type (None matches all) and wake the hosts."""
 
         async with self._pool_connection() as conn:
             async with conn.transaction():
-                await conn.execute(
-                    """INSERT INTO pgbus.message(
-                    key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
-                    SELECT key, queue_name, message_type, payload, priority, correlation_key, scheduled_at
-                    FROM pgbus.dead_letter
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
+                # One statement, so a dead letter captured meanwhile is not deleted without being moved.
+                rows = await conn.fetch(
+                    """WITH moved AS (
+                        DELETE FROM pgbus.dead_letter
+                        WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)
+                        RETURNING key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
+                    INSERT INTO pgbus.message(
+                        key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
+                    SELECT key, queue_name, message_type, payload, priority, correlation_key,
+                           COALESCE(scheduled_at, CURRENT_TIMESTAMP::TIMESTAMP)
+                    FROM moved
+                    RETURNING queue_name""",
                     queue_name, message_type)
 
-                await conn.execute(
-                    """DELETE FROM pgbus.dead_letter 
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
-                    queue_name, message_type)
+                for queue in sorted({row['queue_name'] for row in rows}):
+                    await conn.execute("SELECT pg_notify($1, '')", queue)
 
     async def _pull_and_lock(self,
                              queue_name: str,

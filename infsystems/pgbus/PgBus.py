@@ -192,30 +192,29 @@ class PgBus(BasePgBus):
             self._logger.warning(f'message_type of {reg.message_type} for {reg.queue_name} queue is not active!')
 
         try:
-
-
-            if reg.prevent_duplication and await self._find_duplicates(
-                    queue_name=queue_name,
-                    payload=payload,
-                    message_type = message_type,
-                    conn=conn,
-                    for_deferral=False):
-
-                self._logger.warning(f'Found existing duplicated messages in queue'
-                                     f'{message_type}@{queue_name} with the same payload!')
-                return False
-
-            message = PgBusMessage(
-                key=str(uuid6.uuid7()),
-                queue_name=queue_name,
-                message_type=message_type,
-                payload=payload,
-                priority=priority,
-                correlation_key=correlation_key)
-
-            self._logger.debug(f'Sending {message.model_dump_json()}')
-
             async with conn.transaction():
+                if reg.prevent_duplication:
+                    await self._lock_payload(queue_name, message_type, payload, conn)
+                    if await self._find_duplicates(
+                            queue_name=queue_name,
+                            payload=payload,
+                            message_type=message_type,
+                            conn=conn,
+                            for_deferral=False):
+                        self._logger.warning(f'Found existing duplicated messages in queue '
+                                             f'{message_type}@{queue_name} with the same payload!')
+                        return False
+
+                message = PgBusMessage(
+                    key=str(uuid6.uuid7()),
+                    queue_name=queue_name,
+                    message_type=message_type,
+                    payload=payload,
+                    priority=priority,
+                    correlation_key=correlation_key)
+
+                self._logger.debug(f'Sending {message.model_dump_json()}')
+
                 stmt = "SELECT pg_notify($1, $2);"
                 await conn.fetchval(stmt, queue_name, message.key)
                 await self._insert_message(message=message, conn=conn, minutes_in_future=0)
@@ -244,16 +243,17 @@ class PgBus(BasePgBus):
 
                 reg = await self._get_registration(message.queue_name, message.message_type, conn)
 
-                if reg.prevent_duplication and await self._find_duplicates(
-                        queue_name=message.queue_name,
-                        payload=message.payload,
-                        message_type=message.message_type,
-                        conn=conn,
-                        for_deferral=True
-                        ):
-                    self._logger.debug(
-                        "Message %s@%s has already been deferred", message.message_type, message.queue_name)
-                    return False
+                if reg.prevent_duplication:
+                    await self._lock_payload(message.queue_name, message.message_type, message.payload, conn)
+                    if await self._find_duplicates(
+                            queue_name=message.queue_name,
+                            payload=message.payload,
+                            message_type=message.message_type,
+                            conn=conn,
+                            for_deferral=True):
+                        self._logger.debug(
+                            "Message %s@%s has already been deferred", message.message_type, message.queue_name)
+                        return False
 
                 message_copy = message.model_copy(deep=True)
                 message_copy.key = str(uuid6.uuid7())
@@ -292,6 +292,19 @@ class PgBus(BasePgBus):
             key = self.get_registration_map_key(reg.queue_name, reg.message_type)
             self.registration_map[key] = reg
         self._logger.debug(f'Loaded {len(rows)} registered queues.')
+
+    @staticmethod
+    async def _lock_payload(queue_name: str, message_type: str, payload: str,
+                            conn: asyncpg.connection.Connection) -> None:
+        """Make concurrent senders of one payload take turns until the surrounding transaction ends.
+
+        The next sender's duplicate check then sees the row this one inserted. chr(1) separates the parts;
+        Postgres rejects chr(0).
+        """
+        await conn.execute(
+            """SELECT pg_advisory_xact_lock(
+                hashtextextended($1::TEXT || chr(1) || $2::TEXT || chr(1) || $3::TEXT, 0))""",
+            queue_name, message_type, payload)
 
     async def _find_duplicates(self,
                                queue_name: str,
