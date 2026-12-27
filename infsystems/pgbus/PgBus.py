@@ -15,12 +15,15 @@ class PgBus(BasePgBus):
     """
     Implementation of the BasePgBus
     """
-    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = 30):
+    # Class-level default, so that a subclass whose __init__ does not call super() still works.
+    acquire_timeout: float | None = None
+
+    def __init__(self, pg_pool: asyncpg.Pool, acquire_timeout: float | None = None):
         """
         Args:
             pg_pool: The asyncpg pool used whenever a call is made without conn=.
             acquire_timeout: Seconds to wait for a free pool connection before raising PoolAcquireTimeoutError;
-                             None waits forever.
+                             None (the default) waits forever.
         """
         self.pool = pg_pool
         self.acquire_timeout = acquire_timeout
@@ -29,9 +32,11 @@ class PgBus(BasePgBus):
         self.registration_map: dict[str, PgBusRegistration] = dict()
 
     async def acquire(self, timeout: float | None = _DEFAULT) -> asyncpg.connection.Connection:
-        """Acquire a pool connection, raising PoolAcquireTimeoutError instead of waiting forever."""
+        """Acquire a pool connection, raising PoolAcquireTimeoutError when a timeout is set and expires."""
         if timeout is _DEFAULT:
             timeout = self.acquire_timeout
+        if timeout is None:
+            return await self.pool.acquire()
         try:
             return await self.pool.acquire(timeout=timeout)
         except asyncio.TimeoutError as ex:
@@ -56,7 +61,7 @@ class PgBus(BasePgBus):
                                      pool_name: str = 'PgBus-Pool',
                                      min_pool_size: int  = 1,
                                      max_pool_size: int  = 10,
-                                     acquire_timeout: float | None = 30) -> "PgBus":
+                                     acquire_timeout: float | None = None) -> "PgBus":
         """
         Factory method to create an instance of this class with connection string
         Alternative is to construct with an injected asyncpg.Pool instance.
@@ -65,7 +70,7 @@ class PgBus(BasePgBus):
             pool_name: Name of the connection pool
             min_pool_size: Minimum number of connections in the pool
             max_pool_size: Maximum number of connections in the pool
-            acquire_timeout: Seconds to wait for a free pool connection; None waits forever
+            acquire_timeout: Seconds to wait for a free pool connection; None (the default) waits forever
         Returns:
             An instance of PgBus
         """
@@ -74,7 +79,9 @@ class PgBus(BasePgBus):
                                          server_settings={'application_name': f'{pool_name}'},
                                          min_size=min_pool_size,
                                          max_size=max_pool_size)
-        self = cls(pg_pool=pool, acquire_timeout=acquire_timeout)
+        # Set after construction: a subclass written for 0.1.0 may define __init__(self, pg_pool) only.
+        self = cls(pg_pool=pool)
+        self.acquire_timeout = acquire_timeout
         return self
 
     async def publish(self,

@@ -12,6 +12,7 @@ import datetime
 import inspect
 import contextlib
 import asyncpg
+import gc  # noqa: F401 - unused here, importable from this module since 0.1.0
 import uuid6
 import signal
 import sys
@@ -21,6 +22,11 @@ if sys.version_info < (3, 11, 0):
     from async_timeout import timeout as _timeout
 else:
     from asyncio import timeout as _timeout
+
+try:
+    import psutil  # noqa: F401 - unused here, importable from this module since 0.1.0
+except ImportError:
+    psutil = None
 
 class PgBusHost:
     def __init__(self,
@@ -410,12 +416,13 @@ class PgBusHost:
         total_workers = queue_count * workers_per_queue
         pool_max_size = self._bus.pool.get_max_size()
         if total_workers >= pool_max_size:
-            raise ValueError(
-                f'{queue_count} queue(s) x max_workers_per_queue={workers_per_queue} = {total_workers} workers, '
-                f'but the pool max_size is {pool_max_size}. Each worker holds one pool connection for as long as '
-                f'it runs, so the pool needs more connections than workers (max_size of at least '
-                f'{total_workers + 1}, more if the same pool also serves sends outside handlers). '
-                f'Enlarge the pool or lower max_workers_per_queue.')
+            self._logger.warning(
+                '%d queue(s) x max_workers_per_queue=%d = %d workers, but the pool max_size is %d. Each worker '
+                'holds one pool connection for as long as it runs, so with every worker busy a handler that calls '
+                'the bus without conn= waits for a connection that may never be released. Use a max_size of at '
+                'least %d (more if the same pool also serves sends outside handlers), or lower '
+                'max_workers_per_queue.',
+                queue_count, workers_per_queue, total_workers, pool_max_size, total_workers + 1)
 
     async def _cancel_workers(self) -> None:
         tasks = [t for t in self._puller_tasks if not t.done()]

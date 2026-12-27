@@ -63,6 +63,19 @@ async def test_no_retry_exception_dead_letters_after_one_attempt(bus, db, prefix
     assert handlers.CALLS[queue] == ["once"]
 
 
+async def test_not_implemented_error_is_dead_lettered_without_retry(bus, db, prefix, settings):
+    queue = prefix + "notimpl"
+    await register(bus, registration(queue, "not_implemented_handler"))
+
+    async with running_host(bus, db, [queue], settings):
+        await bus.send(queue, "msg", payload="once")
+        assert await wait_until(lambda: count(db, "dead_letter", queue))
+
+    assert handlers.CALLS[queue] == ["once"]
+    error = await db.fetchval("SELECT error FROM pgbus.dead_letter WHERE queue_name = $1", queue)
+    assert "NotImplementedError: nothing handles this" in error
+
+
 async def test_deferred_message_is_not_processed_early(bus, db, prefix, settings):
     queue = prefix + "deferhost"
     await register(bus, registration(queue, "ok_handler"))

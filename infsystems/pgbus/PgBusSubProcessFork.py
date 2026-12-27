@@ -7,6 +7,7 @@ import traceback
 from pydoc import locate
 from infsystems.pgbus.PgBusHandlerContext import *
 import asyncio
+from dotenv import load_dotenv
 from infsystems.pgbus.bus_model import NoRetryException, PgBusMessage
 
 logger = logging.getLogger(__name__)
@@ -120,6 +121,7 @@ class PgBusSubProcessFork:
                          logger_queue: multiprocessing.Queue,
                          result_queue: multiprocessing.Queue,
                          log_level: int = logging.WARNING):
+        load_dotenv()
         try:
             # Forward the child's records to the parent's handlers, at the parent's level.
             h = logging.handlers.QueueHandler(logger_queue)
