@@ -1,175 +1,292 @@
 # PgBus
 
-Python based lightweight Service Bus built on PostgreSQL LISTEN-NOTIFY. 
+[![CI](https://github.com/Infinite-Investment-Systems/PgBus/actions/workflows/ci.yml/badge.svg)](https://github.com/Infinite-Investment-Systems/PgBus/actions/workflows/ci.yml)
+<!-- The PyPI badges show "not found" until the first release is published. -->
+[![PyPI](https://img.shields.io/pypi/v/pgbus)](https://pypi.org/project/pgbus/)
+[![Python](https://img.shields.io/pypi/pyversions/pgbus)](https://pypi.org/project/pgbus/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue)](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/LICENSE)
 
-Producers enqueue messages; a host process listens on channels and dispatches handlers either in-process or in a subprocess.
+A message bus for Python on PostgreSQL: `LISTEN/NOTIFY` for wake-ups, `FOR UPDATE SKIP LOCKED` for exclusive dequeue, and nothing else to run.
+
+Producers send commands, publish events and defer work; hosts consume queues and run handlers in-process or in recycled worker processes. By default an in-process handler runs inside the transaction that dequeues its message, so the handler's database writes, the log entry and the removal of the message commit together, or not at all.
 
 <img width="512" height="512" alt="PGBUS_IMAGE" src="https://github.com/user-attachments/assets/620bdf23-c611-42fb-8019-6c773fec76f8" />
 
+> **Status: alpha.** The current release is 1.0.0a2, the second alpha of 1.0. The API and the schema are what 1.0 is meant to be, but they may still change before 1.0.0 on the strength of feedback; pin the exact version and read the [changelog](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md) before upgrading.
+
+## Why PgBus
+If your application already keeps its state in PostgreSQL, PgBus gives you queues, events and retries without another broker to run, back up and keep consistent with the database. Its handlers can run inside the transaction that dequeues the message, so the handler's writes, any messages it sends and the removal of the message commit atomically: a crash or an exception never leaves a half-processed message behind, only a message that is attempted again (or, after its last attempt, dead-lettered).
+
 ## Features
-- PostgreSQL-backed queues using `LISTEN/NOTIFY` for near real-time delivery.
-- Commands (`send`), events (`publish` fan-out to multiple queues), and `defer` for scheduled work.
-- Duplicate prevention per queue, priorities, correlation keys, dead-letter queue, and optional message logging.
-- Pluggable handlers: run in-process or in a separate Python process for isolation.
-- Configurable worker concurrency per queue.
+- Commands (`send`), events (`publish`, fan-out to every queue subscribed to a topic), delayed and scheduled messages (`defer`, `schedule`).
+- Transactional handlers: effectively-once processing with respect to database state.
+- Leased handlers for long work: no transaction held while the handler runs, a visibility timeout when a host dies.
+- Retries with exponential back-off by rescheduling (no lock held between attempts), dead letters that keep the message key, `NoRetry`.
+- Atomic duplicate prevention, priorities, correlation keys, an optional processing log.
+- Sub-process handlers in a recycled process pool, for handlers whose memory must be returned to the operating system.
+- Handlers registered in code; the database holds routing metadata only.
+- Notifications sent after commit, or not at all (adaptive polling).
+- Metrics hooks with Prometheus and OpenTelemetry adapters, structured log records, and a `pgbus` command for inspection and dead-letter handling.
+- A SQL producer API (`pgbus.send(...)`) for pg_cron jobs, triggers and other languages.
+- A ready-made consumer process (`pgbus.service`) with health, readiness, status and metrics endpoints and a graceful SIGTERM drain, and framework-agnostic admin queries (`pgbus.inspect`).
+- Fully typed (`py.typed`, checked with `mypy --strict`).
 
 ## Requirements
 - Python 3.10+
-- PostgreSQL with `LISTEN/NOTIFY` enabled; a connection that supports session pooling (PgBouncer must be in session mode or bypassed for listeners).
+- PostgreSQL 13+ (CI runs the test suite against PostgreSQL 16)
 
 ## Install
-PgBus is not on PyPI yet; install it from a clone of this repository:
 ```bash
-python -m pip install .
+python -m pip install --pre pgbus
 ```
-The distribution is named `pgbus`, but the import path is `infsystems.pgbus`.
+`--pre` is needed while only alpha releases exist. Extras: `pgbus[service]` (the consumer process: starlette, uvicorn, pyyaml), `pgbus[prometheus]`, `pgbus[opentelemetry]`. The distribution and the import package are both `pgbus`. Until the first release reaches PyPI, install from a clone with `python -m pip install .`.
 
 ## Database setup
-Run the included SQL once on your database. From a source checkout:
 ```bash
-psql "$POSTGRES_URL" -f infsystems/pgbus/database/setup.sql
+pgbus schema ensure "$POSTGRES_URL"
 ```
-The script is also installed with the package; print its location with:
-```bash
-python -c "import importlib.resources as r; print(r.files('infsystems.pgbus') / 'database' / 'setup.sql')"
-```
-This creates the `pgbus` schema and tables (`registration`, `message`, `dead_letter`, `message_log`).
-
-## Core concepts
-- **Registration**: Each queue/message_type pair is stored in `pgbus.registration` and points to a handler function path.
-- **Send**: Enqueue a command to a queue (`send`), optionally with priority and correlation key.
-- **Publish**: Fan-out to all queues registered to a topic (`publish`).
-- **Defer**: Schedule a message for later (`defer`); the host polls due messages.
-- **Host**: `PgBusHost` listens to channels and runs handlers with bounded concurrency.
+or `python -m pgbus.schema ensure "$POSTGRES_URL"`, or `await pgbus.schema.ensure(conn)`. This creates the `pgbus` schema: `registration`, `message`, `dead_letter`, `message_log` and `schema_version`. A database set up by PgBus 0.x needs `pgbus schema migrate "$POSTGRES_URL"` instead; see [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md). Producers and hosts check the schema version and raise `SchemaVersionMismatch` when it is wrong.
 
 ## Quick start
 
-### 1) Create a handler
-Create an importable module with an async function that takes `context: PgBusHandlerContext` and `message: PgBusMessage`. The annotations are required: `PgBusHost.register()` rejects handlers whose `context` and `message` parameters are not annotated with these types. See `TestHandler.py` for more patterns.
-
+### 1) Write handlers
+A handler is an async function that takes a `HandlerContext` and a `Message`.
 ```python
 # my_handlers.py
 import logging
-from infsystems.pgbus.PgBusHandlerContext import PgBusHandlerContext
-from infsystems.pgbus.bus_model import PgBusMessage
+from pgbus import HandlerContext, Message
 
 logger = logging.getLogger(__name__)
 
-async def print_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
-	logger.info("Got %s on %s", message.payload, message.queue_name)
+async def print_handler(context: HandlerContext, message: Message) -> None:
+    logger.info("Got %s on %s", message.payload, message.queue_name)
+
+async def place_order(context: HandlerContext, message: Message) -> None:
+    # Same transaction as the dequeue: this row, the follow-up message and the removal of
+    # `message` commit together.
+    await context.connection.execute("INSERT INTO orders(body) VALUES($1)", message.payload)
+    await context.send("emails", "order_placed", payload=message.payload)
 ```
 
-### 2) Register the queue
+### 2) Register them and run a host
 ```python
+# consumer.py
 import asyncio
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import PgBusRegistration
+from pgbus import Bus, Host, HostSettings, RetryPolicy
+from my_handlers import place_order, print_handler
 
-POSTGRES_URL = "postgres://user:pass@host:5432/db"
+POSTGRES_URL = "postgresql://user:pass@host:5432/db"
 
 async def main():
-	bus = await PgBus.from_connection_string(POSTGRES_URL)
-	host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
-
-	await host.register(PgBusRegistration(
-		queue_name="demo_queue",
-		message_type="print",
-		topic_name=None,
-		handler_function="my_handlers.print_handler",
-		run_as_subprocess=False,
-		keep_log=True,
-	))
-
-	# Runs until SIGINT/SIGTERM (Ctrl+C on Windows), then stops gracefully.
-	await host.run_until_signal(["demo_queue"])
-	await bus.pool.close()
+    async with await Bus.from_connection_string(POSTGRES_URL) as bus:
+        host = Host(bus, POSTGRES_URL, HostSettings(max_workers_per_queue=2))
+        host.register("demo", "print", print_handler, keep_log=True)
+        host.register("orders", "place", place_order, retry_policy=RetryPolicy(max_attempts=5))
+        # Writes the registrations, then runs until SIGINT/SIGTERM (Ctrl+C on Windows) and stops gracefully.
+        await host.run_until_signal()
 
 if __name__ == "__main__":
-	asyncio.run(main())
+    asyncio.run(main())
 ```
+The decorator form works too:
+```python
+from pgbus import Registry
 
-Notes:
-- `connection_string_bypassed_pgbouncer` should point to a session-capable connection for LISTEN/NOTIFY.
-- Concurrency per queue is controlled by `PgBusHostSettings.max_workers_per_queue` (default 1). The bus pool must be larger than the total number of workers; see [Pool sizing](#pool-sizing).
+registry = Registry()
+
+@registry.handler("demo", "print", keep_log=True)
+async def print_handler(context, message): ...
+
+host = Host(bus, POSTGRES_URL, registry=registry)
+```
+The host's `dsn` (second argument) is used for `LISTEN` and must reach Postgres directly or through a session-mode pooler.
 
 ### 3) Produce messages
-From any producer with the same DB:
 ```python
-import asyncio
-from infsystems.pgbus.PgBus import PgBus
+from datetime import datetime, timedelta, timezone
+from pgbus import Bus, Message
 
-POSTGRES_URL = "postgres://user:pass@host:5432/db"
+async with await Bus.from_connection_string(POSTGRES_URL) as bus:
+    await bus.send("demo", "print", payload="hello world", priority=5, correlation_key="req-42")
+    await bus.publish("order_events", payload='{"id": 7}')    # every queue registered with topic_name="order_events"
 
-async def main():
-	bus = await PgBus.from_connection_string(POSTGRES_URL)
-	await bus.send("demo_queue", "print", payload="hello world", priority=0)
+    later = Message(queue_name="demo", message_type="print", payload="later")
+    await bus.defer(later, timedelta(minutes=5))              # or seconds: bus.defer(later, 300)
+    await bus.schedule(later, datetime(2030, 1, 1, tzinfo=timezone.utc))
+```
+Payloads are strings; serialise JSON yourself. A producer can only send to a `(queue_name, message_type)` that a host has registered (`RegistrationNotFound` otherwise).
 
-asyncio.run(main())
+From SQL (a pg_cron job, a trigger, another language), with the same duplicate prevention and notification:
+```sql
+SELECT pgbus.send('demo', 'print', 'hello from SQL');                     -- the new key, or NULL if deduplicated
+SELECT pgbus.send('demo', 'print', 'later', delay => interval '5 minutes');
+```
+See "Sending from SQL" in [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md#sending-from-sql).
+
+To make a message part of your own transaction, pass your connection and announce it after the commit:
+```python
+async with conn.transaction():
+    await conn.execute("UPDATE accounts SET ...")
+    await bus.send("ledger", "entry", payload=body, conn=conn)
+await bus.flush_notifications(conn)   # forgetting it costs latency only: hosts poll
 ```
 
-### 4) Publish to a topic (fan-out)
-If multiple queues are registered with the same `topic_name`, you can broadcast:
+## Registering handlers
+`host.register(queue_name, message_type, handler, **options)`, or `@registry.handler(queue_name, message_type, **options)`:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `topic_name` | `None` | Subscribe the queue to a topic for `publish`. |
+| `keep_log` | `False` | Write a `pgbus.message_log` row per processed or dead-lettered message. |
+| `prevent_duplication` | `True` | `send` returns `False` (or raises `DuplicateMessage` with `raise_on_duplicate=True`) when the same payload is already in the queue for this queue and type, being handled included. Atomic. |
+| `retry_policy` | host defaults | `RetryPolicy(max_attempts, backoff_base_seconds, backoff_factor, max_backoff_seconds)`. |
+| `execution_mode` | `"transactional"` in-process, `"leased"` in a sub-process | See below. |
+| `lease_seconds` | `HostSettings.lease_seconds` | Lease length in leased mode. |
+| `isolation` | `"inproc"` | `"pool"` (same as `run_as_subprocess=True`): a recycled worker process; `"fresh"`: a new process per message. |
+| `description` | `None` | Free text stored in the table. |
+
+The routing metadata is written to `pgbus.registration` when the host starts (`await host.sync_registrations()` does it earlier). The table records each handler's dotted name in `handler_name`, for operators, but never decides which code runs: nobody with write access to it can make a host run anything.
+
+### Migrating from table-driven dispatch
+PgBus 0.x read the handler's dotted name from `pgbus.registration.handler_function` and imported it. The migration renames that column `handler_name` and keeps its values, and `Registry.from_database()` can build a registry from them, so an existing deployment can move to 1.0 before it writes its registry in code:
+
 ```python
-await bus.publish("orders", payload="created", priority=0)
+async with bus.connection() as conn:
+    registry = await Registry.from_database(
+        conn,
+        allowed_modules=["myapp.handlers"],   # import only from these modules (prefix match at a dot)
+        handler_attr="run",                   # handler_name names a module; its `run` coroutine is the handler
+        queues=["etl", "reports"],            # only these queues' rows (the table may be shared)
+        isolation="fresh",                    # for run_as_subprocess rows; the default; or "pool"
+    )
+host = Host(bus, dsn, settings, registry=registry)
 ```
 
-### 5) Defer a message
-```python
-from infsystems.pgbus.bus_model import PgBusMessage
+A row whose `handler_name` is NULL, outside `allowed_modules`, not importable or not an async function raises `HandlerLoadError` naming the row. **Trust:** with this loader, anyone who can write `pgbus.registration.handler_name` can make your hosts run any coroutine function defined in the allowed modules. Keep `allowed_modules` as narrow as your handler packages, restrict write access to `pgbus.registration`, and treat the loader as a migration step: once the registry is in code, drop it. Every `Host.start()` with such a registry logs a warning that says so.
 
-msg = PgBusMessage(queue_name="demo_queue", message_type="print", payload="later")
-await bus.defer(msg, minutes_in_future=5)
+## Execution modes
+- **Transactional** (default in-process): the handler runs inside the worker's transaction, in a savepoint. Use `context.connection` for writes that must commit with the message, and `context.send/publish/defer/schedule` for follow-up messages. A failed attempt's writes are rolled back, and the message is rescheduled in the same short transaction. Never `COMMIT` or `ROLLBACK` on `context.connection`.
+- **Leased**: the message is claimed with a lease (`locked_until`), the handler runs with no transaction open while the lease is renewed, and a second short transaction deletes, reschedules or dead-letters it. If the host dies the lease expires and the message becomes visible again; a message whose leases keep expiring is dead-lettered after `max_attempts`. A host that cannot renew a lease before it runs out aborts the attempt itself (outcome `lease_lost`), so a short lease is safe for a long handler. Use it for long handlers. `context.connection` is `None`.
+- **Sub-process** handlers (`isolation="pool"` or `"fresh"`) always run leased, get no bus or connection, and must be module-level functions. Their `context.state` is what the pool's initializer returned in that worker process (`HostSettings.subprocess_initializer`), so a worker builds its application objects once rather than per message. Workers are started with `spawn`, so the application's main module must be import-safe (`if __name__ == "__main__":`).
+
+What each mode guarantees is spelled out in [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md).
+
+Raise `NoRetry` to dead-letter a message without further attempts (also from a sub-process).
+
+## Host settings
+`HostSettings` (every field can also come from a `PGBUS_`-prefixed environment variable, e.g. `PGBUS_MAX_ATTEMPTS=5`):
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `max_attempts`, `backoff_base_seconds`, `backoff_factor`, `max_backoff_seconds` | 4, 2, 2, 300 | Default retry policy: the wait after failed attempt *n* is `min(base * factor ** (n - 1), max)`. |
+| `max_workers_per_queue` | 1 | Most concurrent workers per queue; workers are added as backlog is found. |
+| `handler_timeout_seconds` | `None` | Limit per attempt; a timed-out attempt counts as failed, and a sub-process worker is killed. |
+| `lease_seconds` | 60 | Leased mode claim length; renewed every third of it. |
+| `poll_interval_seconds` | 60 | Longest gap between polls of a queue. Polling is adaptive: 1 s after finding work, doubling to this. |
+| `notify_mode` | the bus's | How messages sent in a handler's transaction are announced. |
+| `registration_ttl_seconds` | 60 | How long the host trusts its copy of its registrations' flags without a change notification. |
+| `subprocess_pool_size` | one per queue | Worker processes for sub-process handlers. |
+| `max_tasks_per_child`, `subprocess_max_rss_mb` | 100, `None` | Recycle a worker after this many messages, or when its resident memory passes the limit. |
+| `subprocess_start_method` | `"spawn"` | `multiprocessing` start method of the workers. |
+| `subprocess_initializer`, `subprocess_finalizer` | `None` | Dotted paths of the worker processes' lifecycle hooks: the initializer runs once per worker and its return value is `context.state` for the handlers in it; the finalizer gets that value before the worker exits. `Host(subprocess_initializer=..., subprocess_finalizer=...)` takes functions instead. |
+| `pool_acquire_timeout_seconds` | 30 | Wait for a pool connection before raising `PoolAcquireTimeout`. |
+| `metrics_sample_interval_seconds` | `None` | Report queue depth and oldest-message age to the metrics hooks this often; off by default. |
+
+`Bus(...)` / `Bus.from_connection_string(...)` take `acquire_timeout`, `notify_mode` (`"after_commit"`, `"off"`), `registration_ttl_seconds` and (`from_connection_string` only) `watch_registrations`.
+
+Producers cache `pgbus.registration` for `registration_ttl_seconds` (default 60), so a registration change reaches them within that time. `watch_registrations=True` makes the bus also `LISTEN` on `pgbus_registration_changed`, on one more connection, and drop its cache as soon as a change is announced. Turn it on when a producer must stop sending to an unregistered type, or honour a changed `prevent_duplication`, at once rather than within the TTL; leave it off for short-lived producers, behind PgBouncer's transaction mode, or when a lower TTL is good enough. Hosts always listen for registration changes on their own LISTEN connection.
+
+## Running and stopping
+- `await host.start(queue_list=None)` consumes the given queues (default: every queue in the registry) until `await host.stop()`; `run_until_signal()` adds SIGINT/SIGTERM handling.
+- `stop(graceful_timeout=30)` stops pulling, lets running handlers finish for up to `graceful_timeout` seconds, then cancels them; their messages stay queued.
+- `async with Host(...) as host:` stops on exit.
+
+## Running as a service
+`pip install pgbus[service]` adds a ready-made consumer process: a host plus an HTTP API on the same event loop, settings from YAML and `PGBUS_` environment variables, and a graceful drain on SIGTERM.
+
+```python
+from pgbus.service import ConsumerService, ServiceSettings
+
+settings = ServiceSettings.load("service.yaml")   # queues, dsn (or PGBUS_DSN), api_port, graceful_timeout_seconds, ...
+ConsumerService(settings, registry, state_factory=build_container).run()
 ```
 
-## Handler options
-- `run_as_subprocess=True` runs the handler in a new Python process (`multiprocessing.Process`, spawned rather than forked on Windows and macOS) for isolation. The handler then gets no bus and no shared connection, so its work is not part of the dequeue transaction; on spawn platforms the host script's entry point must be guarded with `if __name__ == "__main__":`. Otherwise the handler runs in-process and can share the DB connection, and its transaction, via `context.shared_pg_connection`.
-- `prevent_duplication=True` rejects enqueues with identical payload/queue/message_type already pending.
-- `keep_log=True` writes to `pgbus.message_log` after processing.
+| Endpoint | |
+|---|---|
+| `GET /health/live` | the host has not failed and its listener is alive |
+| `GET /health/ready` | schema checked, LISTEN established, not draining, optionally no queue's oldest message older than `readiness_max_oldest_age_seconds` |
+| `GET /status` | state, per-queue counts and oldest age, handlers in flight, dead letters |
+| `GET /metrics` | Prometheus, with `metrics: prometheus` |
+| `POST /shutdown`, `POST /registrations/{queue}/{type}/pause\|resume` | loopback only, or with `Authorization: Bearer <shutdown_token>` |
 
-## Writing in-process handlers
-- Each attempt runs inside a savepoint of the worker's transaction. If the attempt raises (including a database error on `context.shared_pg_connection`), its writes are rolled back before the retry or the dead letter, so only the successful attempt's writes commit, together with the message log entry and the removal of the message. A handler that catches a database error and returns normally still counts as failed, because the transaction is left aborted.
-- Send follow-up messages with `context.send(...)`, `context.publish(...)` and `context.defer(...)`. They run on the shared connection, so the new messages commit atomically with the handler's message and the handler never needs a second pool connection. `context.bus` is still available; calling it without `conn=` takes another connection from the pool.
-- Do not `COMMIT` or `ROLLBACK` on the shared connection.
-- Raise `NoRetryException` (from `infsystems.pgbus.bus_model`) to dead-letter a message without further attempts. This works for sub-process handlers too.
+SIGTERM (or `POST /shutdown`) turns readiness off, stops pulling, gives running handlers `graceful_timeout_seconds`, then exits. `await service.serve()` embeds it in an application that owns the event loop. Kubernetes and docker-compose examples: [docs/DEPLOYMENT.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DEPLOYMENT.md); a runnable one: `examples/service.py`.
 
-## Running and stopping the host
-- `await host.start(queues)` runs until `await host.stop()` is called (or the task running it is cancelled), then returns.
-- `stop(graceful_timeout=30)` stops launching workers, closes the listener, and waits up to `graceful_timeout` seconds for handlers that are running. Handlers still running after that are cancelled: their transaction rolls back and the message stays in the queue for the next run. A sub-process handler's child is killed.
-- `async with PgBusHost(...) as host:` calls `stop()` on exit; `aclose()` is an alias for `stop()`.
-- `await host.run_until_signal(queues, graceful_timeout=30)` runs the host until SIGINT or SIGTERM and then stops it gracefully. On Windows, where the event loop cannot install signal handlers, Ctrl+C reaches the program as a cancellation or `KeyboardInterrupt`; the host is stopped gracefully as well and the interruption is re-raised.
+## Metrics
+Pass a `pgbus.metrics.Metrics` implementation to `Bus(metrics=...)` (or `Bus.from_connection_string(..., metrics=...)`); a host uses its bus's unless given `Host(metrics=...)`.
+```python
+from pgbus.metrics import PrometheusMetrics, OpenTelemetryMetrics, InMemoryMetrics
 
-## Pool sizing
-Every worker holds one connection from the bus pool for as long as it runs. `start()` therefore raises `ValueError` unless the pool's `max_size` is larger than `len(queues) * max_workers_per_queue`; leave more headroom when the same pool also serves sends outside handlers. The listener uses its own connection outside the pool.
+bus = await Bus.from_connection_string(POSTGRES_URL, metrics=PrometheusMetrics())   # pip install pgbus[prometheus]
+# or OpenTelemetryMetrics() (pip install pgbus[opentelemetry]), or InMemoryMetrics() for tests and debugging
+host = Host(bus, POSTGRES_URL, HostSettings(metrics_sample_interval_seconds=15))
+```
+Hooks: `message_pulled`, `handler_started`, `handler_finished` (outcome `ok`, `failed`, `timed_out`, `dead_lettered`, `cancelled`, `stale` or `lease_lost`, with duration and attempt), `message_dead_lettered`, `message_sent` (with `deduplicated`), `message_published` (with the fan-out), `notification_sent`, `lease_renewed`, `lease_expired`, `worker_started`, `worker_stopped`, `process_pool_worker_recycled`, and the sampled gauges `queue_depth` and `oldest_message_age`. Every hook does nothing by default, so a subclass overrides only what it needs; an exception in a hook is ignored. `await bus.queue_depth()` and `await bus.dead_letter_count()` query the counts directly. What to alert on: [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md#monitoring).
 
-Workers are started on demand: a notification or poll starts one worker, and a worker that finds a message starts a sibling while the queue's limit allows, so idle queues hold no connections.
+## Logging
+PgBus logs under `pgbus.*` and never configures logging itself. At INFO it logs lifecycle events and one WARNING per dead letter; per-message detail (including retried failures) is DEBUG; payloads are never logged.
 
-Every pool acquire is bounded: `PgBus(..., acquire_timeout=30)` / `PgBus.from_connection_string(..., acquire_timeout=30)` for the bus and `PgBusHostSettings.pool_acquire_timeout_seconds` for the host. When no connection becomes free in time, `PoolAcquireTimeoutError` is raised instead of waiting forever.
+While a message is handled, log records carry `message_key`, `queue_name`, `message_type`, `correlation_key` and `attempt` as attributes, so JSON formatters pick them up. Install the context filter on your handler to get them on every record, your handlers' own log lines included (records from sub-process handlers carry them too):
+```python
+import logging
+import pgbus.logging
 
-## Settings
-`PgBusHostSettings` (can be passed to `PgBusHost`):
-- `retry_count` (default 3): number of retries after the first failed attempt, so a message is tried `retry_count + 1` times before it moves to the dead-letter queue.
-- `retry_wait_time` (default 2): base of the exponential back-off between attempts, in seconds. The wait before retry *n* is `retry_wait_time ** n`, so the default waits 2, 4 and 8 seconds. The message stays locked, inside its transaction, while the host waits.
-- `timeout_in_minutes` (default 1, minimum 1): how long a queue may go without a notification before the host polls it anyway. This is also the worst-case latency for deferred messages and for messages requeued from the dead-letter queue, because neither sends a notification when it becomes due.
-- `max_workers_per_queue` (default 1): the most workers a queue runs at once. Workers are added as backlog is found, up to this limit.
-- `handler_timeout_seconds` (default `None`, no limit): limit for one handler attempt. An attempt that runs longer is cancelled (its writes roll back; a sub-process handler's child is killed) and counts as a failed attempt, so it is retried and eventually dead-lettered with a `HandlerTimeoutError`.
-- `pool_acquire_timeout_seconds` (default 30): how long the host waits for a pool connection before raising `PoolAcquireTimeoutError`.
+handler = logging.StreamHandler()
+pgbus.logging.install_context_filter(handler)   # the fields are None outside message handling
+handler.setFormatter(logging.Formatter(
+    "%(asctime)s %(levelname)s %(name)s [%(queue_name)s/%(message_type)s %(message_key)s "
+    "corr=%(correlation_key)s try=%(attempt)s] %(message)s"))
+logging.basicConfig(level=logging.INFO, handlers=[handler])
+```
+The host installs the filter on its own loggers, so records from `pgbus.host`, `pgbus.bus` and `pgbus.process_pool` have the attributes even without this.
 
-Settings can also come from environment variables with the `PGBUS_` prefix, for example `PGBUS_RETRY_COUNT=5`.
+## Command line
+The `pgbus` command (also `python -m pgbus`) takes the DSN as its first argument or from `POSTGRES_URL`:
+```bash
+pgbus queues                                   # pending, scheduled, leased, oldest pending age, retrying, dead
+pgbus dead-letters --queue orders --limit 20
+pgbus requeue --queue orders --type place      # or --key K ..., or --all; --limit N
+pgbus registrations
+pgbus pause orders place                       # and: pgbus resume orders place
+pgbus purge-log --older-than 30 --batch 10000  # message_log retention
+pgbus schema version
+```
 
-## Operational notes
-- The host uses `LISTEN/NOTIFY` per queue channel and `FOR UPDATE SKIP LOCKED` to avoid duplicate processing across workers.
-- On start the host begins listening before it drains the existing backlog, and after the listener reconnects it polls every queue once, so messages sent in those windows do not wait for the poll interval.
-- Dead letters are stored in `pgbus.dead_letter`; `PgBusHost.move_from_dead_letter(queue_name, message_type)` requeues them (passing `None` for both moves every dead letter). Requeued messages are picked up on the next poll, within `timeout_in_minutes`.
-- The included `setup.sql` must be applied before running producers/consumers.
+## Administration
+- Dead letters keep the message key. `await bus.requeue_dead_letters(queue_name=...)` (or `keys=[...]`, `message_type=`, `limit=`, `all=True`) moves them back.
+- `await bus.set_registration_active(queue, type, False)` pauses a registration (messages are accepted and wait), `True` resumes it; `await bus.unregister(queue, type)` removes it. Hosts hear about changes at once through `pgbus_registration_changed`; producers within `registration_ttl_seconds`, or at once with `watch_registrations=True`.
+- The same from a shell: `pgbus requeue`, `pgbus pause`/`resume` (see [Command line](#command-line)).
+- `pgbus.inspect` has the admin queries as plain async functions over a connection, for an admin page or a health check in any framework: `registrations(conn, since=...)` (each registration with queued, processed and dead-letter counts and its oldest due message's age), `queue_stats(conn, queues)`, `dead_letters_by_type`, `messages(conn, queue, type, "queued" | "dead_letter", limit, offset)`, `processed(conn, queue, type, since, until, limit)`, `elapsed_time_series(...)` (time to dequeue and to process per time bucket, from `message_log`) and `delete_messages(conn, keys)`. They return frozen dataclasses; the `pgbus` command is built on them.
+- Operations (pool sizing, PgBouncer, notification modes, autovacuum, log retention, monitoring): [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md).
 
-## Developing locally
-- Install the package in editable mode with dev extras: `python -m pip install -e .[dev]`.
-- Run a local Postgres, apply `setup.sql`, set `POSTGRES_URL`, and run the host script.
-- Run the integration tests with `python -m pytest`. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite applies `setup.sql`, uses uniquely named queues and deletes its own rows afterwards. Without `POSTGRES_URL` every test is skipped. Besides the `pgbus` schema, the suite creates a test-only table `public.pgbus_test_side_effect`, which test handlers write to through the shared connection.
+## Errors
+Everything PgBus raises on purpose derives from `PgBusError`: `RegistrationNotFound`, `DuplicateMessage`, `HandlerTimeout`, `PoolAcquireTimeout`, `SchemaVersionMismatch`, `SubProcessHandlerError`, and `NoRetry`. Database and other errors reach you unwrapped.
+
+## Developing
+- `python -m pip install -e .[dev]`
+- `python -m examples.consumer` and `python -m examples.producer` run a small demo against `POSTGRES_URL`.
+- `python -m pytest` runs the integration tests. They need `POSTGRES_URL` (environment or `.env`) pointing at a disposable database: the suite creates or migrates the `pgbus` schema there, uses uniquely named queues and deletes its rows afterwards, creates a test-only table `public.pgbus_test_side_effect`, and creates and drops scratch databases (`pgbus_test_*`) for the schema tests, which are skipped if the role cannot create databases. Without `POSTGRES_URL` only the tests marked `no_database` run.
+- `ruff check .`, `ruff format --check .` and `mypy` must pass too. [CONTRIBUTING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CONTRIBUTING.md) has the details, including a one-line Docker command for a test database.
+
+## Documentation
+The guides live in the [docs folder](https://github.com/Infinite-Investment-Systems/PgBus/tree/main/docs):
+- [docs/GUARANTEES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/GUARANTEES.md): delivery, ordering and duplicate semantics.
+- [docs/OPERATIONS.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/OPERATIONS.md): running PgBus in production.
+- [docs/MIGRATION.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/MIGRATION.md): upgrading from 0.x and between schema versions.
+- [docs/DEPLOYMENT.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DEPLOYMENT.md): running consumers with `pgbus.service` in Kubernetes, docker-compose or systemd.
+- [docs/RELEASING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/RELEASING.md): how releases are made.
+- [docs/DESIGN_REVIEW.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/docs/DESIGN_REVIEW.md): the review and roadmap behind 1.0.
+
+Also: [CHANGELOG.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md), [CONTRIBUTING.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CONTRIBUTING.md), [SECURITY.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/SECURITY.md) (report vulnerabilities privately) and the [Code of Conduct](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CODE_OF_CONDUCT.md).
 
 ## License
-MIT. See `LICENSE`.
-
-## Third-party notices
-`infsystems/pgbus/pgbus_listener.py` is derived from [asyncpg-listen](https://github.com/anna-money/asyncpg-listen) (MIT, Copyright (c) 2021 Yury Pliner). See `THIRD_PARTY_NOTICES.md`.
+MIT. See [LICENSE](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/LICENSE). `pgbus/listener.py` is derived from [asyncpg-listen](https://github.com/anna-money/asyncpg-listen) (MIT, Copyright (c) 2021 Yury Pliner); see [THIRD_PARTY_NOTICES.md](https://github.com/Infinite-Investment-Systems/PgBus/blob/main/THIRD_PARTY_NOTICES.md).

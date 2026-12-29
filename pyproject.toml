@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgbus"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Lightweight PostgreSQL LISTEN/NOTIFY based message bus"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -12,8 +12,10 @@ license = "MIT"
 license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Infinite Investment Systems" }]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 3 - Alpha",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
+    "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.10",
@@ -22,7 +24,10 @@ classifiers = [
     "Programming Language :: Python :: 3.13",
     "Topic :: Database",
     "Topic :: Software Development :: Libraries",
+    "Topic :: System :: Distributed Computing",
+    "Typing :: Typed",
 ]
+keywords = ["postgresql", "message bus", "queue", "listen notify", "asyncio", "asyncpg"]
 dependencies = [
     "asyncpg>=0.29.0",
     "pydantic>=2.11.0",
@@ -32,25 +37,79 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+prometheus = ["prometheus-client>=0.17"]
+opentelemetry = ["opentelemetry-api>=1.20"]
+service = ["starlette>=0.36", "uvicorn>=0.29", "pyyaml>=6.0"]
 dev = [
     "pytest",
     "pytest-asyncio",
+    "pytest-cov",
     "coloredlogs",
     "python-dotenv",
+    "prometheus-client>=0.17",
+    "opentelemetry-api>=1.20",
+    "opentelemetry-sdk>=1.20",
+    "starlette>=0.36",
+    "uvicorn>=0.29",
+    "pyyaml>=6.0",
+    "httpx>=0.27",
+    "types-PyYAML",
+    "ruff>=0.15",
+    "mypy>=1.15",
+    "types-psutil",
+    # mypy checks the Python 3.10 branch, which imports async_timeout, whatever Python it runs on.
+    "async-timeout>=4.0",
 ]
+
+[project.scripts]
+pgbus = "pgbus.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
+Documentation = "https://github.com/Infinite-Investment-Systems/PgBus/tree/main/docs"
+Changelog = "https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Infinite-Investment-Systems/PgBus/issues"
+Source = "https://github.com/Infinite-Investment-Systems/PgBus"
+
+[tool.setuptools.dynamic]
+version = { attr = "pgbus.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
-include = ["infsystems", "infsystems.*"]
+include = ["pgbus", "pgbus.*"]
 
 [tool.setuptools.package-data]
-"infsystems.pgbus" = ["database/*.sql"]
+"pgbus" = ["py.typed"]
+"pgbus.schema" = ["*.sql"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["no_database: runs without POSTGRES_URL (every other test is skipped when it is unset)"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+extend-exclude = ["pgbus/schema/*.sql"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "ASYNC"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["pgbus", "tests", "examples"]
+
+[tool.ruff.format]
+exclude = ["*.md"]
+
+[tool.mypy]
+python_version = "3.10"
+files = ["pgbus"]
+strict = true
+
+[[tool.mypy.overrides]]
+# asyncpg ships neither inline types nor a py.typed marker, and the third-party asyncpg-stubs pin asyncpg
+# versions tightly; its objects are typed as Any at the boundary instead.
+module = ["asyncpg", "asyncpg.*"]
+ignore_missing_imports = true

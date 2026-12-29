@@ -1,6 +1,7 @@
 # This module is derived from asyncpg-listen (https://github.com/anna-money/asyncpg-listen),
 # modified for PgBus (bounded per-channel concurrency, jittered reconnect backoff, notifications collapsed on
-# arrival under ListenPolicy.LAST, a readiness event, and a synthetic notification after every reconnect).
+# arrival under ListenPolicy.LAST, a readiness event cleared while disconnected, and a synthetic notification
+# after every reconnect).
 #
 # MIT License
 #
@@ -29,15 +30,17 @@ import contextlib
 import dataclasses
 import enum
 import logging
-import sys
-import asyncpg
 import random
-from typing import Any, Callable, Coroutine, Dict, List, Optional, Set, Union
+import sys
+from collections.abc import Callable, Coroutine
+from typing import Any
 
-if sys.version_info < (3, 11, 0):
+import asyncpg
+
+if sys.version_info < (3, 11):
     from async_timeout import timeout
 else:
-    from asyncio import timeout  # type: ignore
+    from asyncio import timeout
 
 logger = logging.getLogger(__name__)
 
@@ -62,12 +65,12 @@ class Notification:
     __slots__ = ("channel", "payload")
 
     channel: str
-    payload: Optional[str]
+    payload: str | None
 
 
 ConnectFunc = Callable[[], Coroutine[Any, Any, asyncpg.Connection]]
-NotificationOrTimeout = Union[Notification, Timeout]
-NotificationHandler = Callable[[NotificationOrTimeout], Coroutine]
+NotificationOrTimeout = Notification | Timeout
+NotificationHandler = Callable[[NotificationOrTimeout], Coroutine[Any, Any, Any]]
 
 NO_TIMEOUT: float = -1
 
@@ -81,26 +84,30 @@ class NotificationListener:
 
     async def run(
         self,
-        handler_per_channel: Dict[str, NotificationHandler],
+        handler_per_channel: dict[str, NotificationHandler],
         *,
         policy: ListenPolicy = ListenPolicy.ALL,
         notification_timeout: float = 30,
         max_concurrency_per_channel: int = 1,
-        ready: Optional[asyncio.Event] = None,
+        ready: asyncio.Event | None = None,
+        keepalive_interval: float | None = None,
     ) -> None:
         """Listen until cancelled.
 
         `ready` is set once LISTEN is active on every channel, so the caller can drain existing work knowing
-        that anything sent from then on produces a notification.
+        that anything sent from then on produces a notification. The connection is checked with a round trip
+        every `keepalive_interval` seconds (default: a third of notification_timeout, at least 1 s).
         """
-        queue_per_channel: Dict[str, "asyncio.Queue[Notification]"] = {
+        if keepalive_interval is None:
+            keepalive_interval = max(1.0, notification_timeout / 3.0)
+        queue_per_channel: dict[str, asyncio.Queue[Notification]] = {
             channel: asyncio.Queue() for channel in handler_per_channel.keys()
         }
 
         read_notifications_task = asyncio.create_task(
             self._read_notifications(
                 queue_per_channel=queue_per_channel,
-                check_interval=max(1.0, notification_timeout / 3.0),
+                check_interval=keepalive_interval,
                 collapse=policy == ListenPolicy.LAST,
                 ready=ready,
             ),
@@ -126,7 +133,7 @@ class NotificationListener:
             await self._cancel_and_await_tasks([read_notifications_task, *process_notifications_tasks])
 
     @staticmethod
-    async def _cancel_and_await_tasks(tasks: "List[asyncio.Task[None]]") -> None:
+    async def _cancel_and_await_tasks(tasks: "list[asyncio.Task[None]]") -> None:
         for t in tasks:
             t.cancel()
         for t in tasks:
@@ -144,7 +151,7 @@ class NotificationListener:
         max_concurrency_per_channel: int,
     ) -> None:
         max_parallel = max(1, max_concurrency_per_channel)
-        inflight: Set["asyncio.Task[None]"] = set()
+        inflight: set[asyncio.Task[None]] = set()
 
         async def _invoke(notification: NotificationOrTimeout) -> None:
             try:
@@ -188,10 +195,10 @@ class NotificationListener:
 
     async def _read_notifications(
         self,
-        queue_per_channel: Dict[str, "asyncio.Queue[Notification]"],
+        queue_per_channel: dict[str, "asyncio.Queue[Notification]"],
         check_interval: float,
         collapse: bool = False,
-        ready: Optional[asyncio.Event] = None,
+        ready: asyncio.Event | None = None,
     ) -> None:
         failed_connect_attempts = 1
         connected_before = False
@@ -200,9 +207,6 @@ class NotificationListener:
                 connection = await self._connect()
                 failed_connect_attempts = 1
                 try:
-
-                    await connection.execute(f"SET application_name TO 'PgBusHost-{'-'.join(queue_per_channel.keys())}'")
-
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)
                         await connection.add_listener(channel, push)
@@ -219,6 +223,8 @@ class NotificationListener:
                         await asyncio.sleep(check_interval)
                         await connection.execute("SELECT 1")
                 finally:
+                    if ready is not None:
+                        ready.clear()  # not listening until the next connection is up
                     await asyncio.shield(connection.close())
             except Exception:
                 # Retry forever: giving up would take the whole host down during a failover or maintenance window.

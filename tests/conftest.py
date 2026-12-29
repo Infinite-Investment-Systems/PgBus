@@ -1,24 +1,23 @@
-"""Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); otherwise every test is skipped."""
+"""Integration-test fixtures. Requires POSTGRES_URL (environment or a .env file); without it only the tests
+marked no_database run."""
+
 import asyncio
 import contextlib
 import os
-import pathlib
 import time
 import uuid
-from typing import Awaitable, Callable
+from collections.abc import Awaitable, Callable
 
 import asyncpg
 import pytest
 from dotenv import find_dotenv, load_dotenv
 
-from infsystems.pgbus.PgBus import PgBus
-from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import PgBusHostSettings, PgBusRegistration
+from pgbus import Bus, Host, HostSettings, schema
+from pgbus.registry import Registry
 from tests import handlers
 
 load_dotenv(find_dotenv())
 POSTGRES_URL = os.getenv("POSTGRES_URL")
-SETUP_SQL = pathlib.Path(__file__).resolve().parents[1] / "infsystems" / "pgbus" / "database" / "setup.sql"
 # Test-only table that handlers write to through the shared connection, to observe what commits.
 SIDE_EFFECT_SQL = "CREATE TABLE IF NOT EXISTS public.pgbus_test_side_effect (queue_name TEXT NOT NULL, payload TEXT)"
 
@@ -28,19 +27,20 @@ def pytest_collection_modifyitems(config, items):
         return
     skip = pytest.mark.skip(reason="POSTGRES_URL is not set")
     for item in items:
-        item.add_marker(skip)
+        if item.get_closest_marker("no_database") is None:
+            item.add_marker(skip)
 
 
 @pytest.fixture(scope="session", autouse=True)
 def database_schema():
-    """Apply setup.sql once; it is idempotent."""
+    """Bring the test database to the current schema once."""
     if not POSTGRES_URL:
         return
 
     async def _apply():
         conn = await asyncpg.connect(POSTGRES_URL)
         try:
-            await conn.execute(SETUP_SQL.read_text())
+            await schema.migrate(conn)  # creates the schema, or converts a version 1 test database
             await conn.execute(SIDE_EFFECT_SQL)
         finally:
             await conn.close()
@@ -60,39 +60,61 @@ async def db(prefix):
     try:
         yield conn
     finally:
-        for table in ("pgbus.message", "pgbus.dead_letter", "pgbus.message_log", "pgbus.registration",
-                      "public.pgbus_test_side_effect"):
+        for table in (
+            "pgbus.message",
+            "pgbus.dead_letter",
+            "pgbus.message_log",
+            "pgbus.registration",
+            "public.pgbus_test_side_effect",
+        ):
             await conn.execute(f"DELETE FROM {table} WHERE queue_name LIKE $1", prefix + "%")
-        for queue in [q for q in handlers.CALLS if q.startswith(prefix)]:
-            del handlers.CALLS[queue]
+        for record in (handlers.CALLS, handlers.CONNECTIONS):
+            for queue in [q for q in record if q.startswith(prefix)]:
+                del record[queue]
         await conn.close()
 
 
 @pytest.fixture
 async def bus():
-    pg_bus = await PgBus.from_connection_string(POSTGRES_URL, max_pool_size=10)
+    pg_bus = await Bus.from_connection_string(POSTGRES_URL, max_pool_size=10)
     try:
         yield pg_bus
     finally:
-        await pg_bus.pool.close()
+        await pg_bus.close()
 
 
 @pytest.fixture
 def settings():
-    return PgBusHostSettings(retry_count=2, retry_wait_time=0.01, timeout_in_minutes=1, max_workers_per_queue=1)
+    return HostSettings(max_attempts=3, backoff_base_seconds=0.01, max_workers_per_queue=1)
 
 
-def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> PgBusRegistration:
+# The handlers of the running test; every host the test creates uses this registry.
+REGISTRY = Registry()
+
+
+@pytest.fixture(autouse=True)
+def _fresh_registry():
+    global REGISTRY
+    REGISTRY = Registry()
+    yield
+
+
+def registration(queue: str, handler: str, message_type: str = "msg", **kwargs) -> dict:
+    """Arguments for Registry.register(): `handler` names a function in tests.handlers."""
     kwargs.setdefault("keep_log", True)
     kwargs.setdefault("prevent_duplication", False)
-    return PgBusRegistration(queue_name=queue, message_type=message_type,
-                             handler_function=f"tests.handlers.{handler}", **kwargs)
+    return dict(queue_name=queue, message_type=message_type, handler=getattr(handlers, handler), **kwargs)
 
 
-async def register(bus: PgBus, *regs: PgBusRegistration) -> None:
-    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL)
+async def register(bus: Bus, *regs: dict) -> None:
+    """Register the handlers in the test's registry and write their routing metadata to the database."""
     for reg in regs:
-        await host.register(reg)
+        REGISTRY.register(**reg)
+    await new_host(bus).sync_registrations()
+
+
+def new_host(bus: Bus, settings: HostSettings | None = None) -> Host:
+    return Host(bus, POSTGRES_URL, settings, registry=REGISTRY)
 
 
 async def count(db: asyncpg.Connection, table: str, queue: str, expected: int | None = None) -> int | bool:
@@ -115,14 +137,23 @@ async def wait_until(predicate: Callable[[], Awaitable[bool]], timeout: float = 
 
 
 async def listener_pid(db: asyncpg.Connection, queues: list[str]) -> int | None:
-    return await db.fetchval("SELECT pid FROM pg_stat_activity WHERE application_name = $1 LIMIT 1",
-                             "PgBusHost-" + "-".join(queues))
+    return await db.fetchval(
+        "SELECT pid FROM pg_stat_activity WHERE application_name = left($1, 63) LIMIT 1",
+        "pgbus-host-" + "-".join(queues),
+    )
 
 
 @contextlib.asynccontextmanager
-async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], settings: PgBusHostSettings):
-    """Run PgBusHost.start() in the background until its listener connection is up."""
-    host = PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+async def running_host(
+    bus: Bus, db: asyncpg.Connection, queues: list[str], settings: HostSettings, polling: bool = True
+):
+    """Run Host.start() in the background until its listener connection is up.
+
+    polling=False turns the adaptive poll off, so only notifications (and retry timers) wake the queues.
+    """
+    host = new_host(bus, settings)
+    if not polling:
+        host._poll_loop = _no_polling
     task = await start_host(host, db, queues)
     try:
         yield host
@@ -131,7 +162,7 @@ async def running_host(bus: PgBus, db: asyncpg.Connection, queues: list[str], se
         await asyncio.wait_for(task, timeout=30)  # stop() makes start() return
 
 
-async def start_host(host: PgBusHost, db: asyncpg.Connection, queues: list[str]) -> asyncio.Task:
+async def start_host(host: Host, db: asyncpg.Connection, queues: list[str]) -> asyncio.Task:
     """Run host.start(queues) as a task and return it once the listener connection is up."""
     task = asyncio.create_task(host.start(list(queues)))
     assert await wait_until(lambda: _has_listener(db, queues, task)), "listener did not connect"
@@ -142,3 +173,7 @@ async def _has_listener(db, queues, task) -> bool:
     if task.done():
         task.result()  # surface start() failures
     return await listener_pid(db, queues) is not None
+
+
+async def _no_polling(queue_name: str) -> None:
+    await asyncio.Event().wait()

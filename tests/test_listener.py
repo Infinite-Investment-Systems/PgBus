@@ -1,9 +1,13 @@
 """NotificationListener details that need no running host."""
+
 import asyncio
 
-from infsystems.pgbus.pgbus_listener import NotificationListener
+import pytest
+
+from pgbus.listener import NotificationListener
 
 
+@pytest.mark.no_database
 async def test_push_collapses_pending_notifications_per_channel():
     """P1-15: under ListenPolicy.LAST the per-channel queue never holds more than one pending notification."""
     queue = asyncio.Queue()
@@ -15,6 +19,7 @@ async def test_push_collapses_pending_notifications_per_channel():
     assert queue.get_nowait().payload == "999"
 
 
+@pytest.mark.no_database
 async def test_push_keeps_every_notification_without_collapse():
     queue = asyncio.Queue()
     push = NotificationListener._get_push_callback(queue)

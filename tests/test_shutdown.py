@@ -1,16 +1,12 @@
 """P0-11: stop(), graceful drain, the async context manager and run_until_signal."""
+
 import asyncio
 import time
 
 import pytest
 
-from infsystems.pgbus.PgBusHost import PgBusHost
 from tests import handlers
-from tests.conftest import POSTGRES_URL, count, listener_pid, register, registration, start_host, wait_until
-
-
-def new_host(bus, settings):
-    return PgBusHost(bus, connection_string_bypassed_pgbouncer=POSTGRES_URL, setting=settings)
+from tests.conftest import count, listener_pid, new_host, register, registration, start_host, wait_until
 
 
 async def handler_started(queue):
