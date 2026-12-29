@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "pgbus"
-version = "0.1.0"
+dynamic = ["version"]
 description = "Lightweight PostgreSQL LISTEN/NOTIFY based message bus"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -13,6 +13,7 @@ license-files = ["LICENSE", "THIRD_PARTY_NOTICES.md"]
 authors = [{ name = "Infinite Investment Systems" }]
 classifiers = [
     "Development Status :: 4 - Beta",
+    "Framework :: AsyncIO",
     "Intended Audience :: Developers",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3 :: Only",
@@ -27,6 +28,7 @@ dependencies = [
     "asyncpg>=0.29.0",
     "pydantic>=2.11.0",
     "pydantic-settings>=2.10.0",
+    "python-dotenv>=1.0.0",
     "uuid6>=2024.1.12",
     "async-timeout>=4.0; python_version < '3.11'",
 ]
@@ -36,11 +38,16 @@ dev = [
     "pytest",
     "pytest-asyncio",
     "coloredlogs",
-    "python-dotenv",
+    "ruff>=0.15",
 ]
 
 [project.urls]
 Homepage = "https://github.com/Infinite-Investment-Systems/PgBus"
+Changelog = "https://github.com/Infinite-Investment-Systems/PgBus/blob/main/CHANGELOG.md"
+Issues = "https://github.com/Infinite-Investment-Systems/PgBus/issues"
+
+[tool.setuptools.dynamic]
+version = { attr = "infsystems.pgbus.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -54,3 +61,11 @@ testpaths = ["tests"]
 pythonpath = ["."]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
+markers = ["no_database: runs without POSTGRES_URL (every other test is skipped when it is unset)"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "B", "ASYNC"]

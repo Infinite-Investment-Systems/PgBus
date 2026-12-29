@@ -2,6 +2,12 @@ import asyncpg
 import abc
 from infsystems.pgbus.bus_model import PgBusMessage
 
+__all__ = [
+    "BasePgBus", "PgBusMessage",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "abc", "asyncpg",
+]
+
 
 class BasePgBus(metaclass=abc.ABCMeta):
     """

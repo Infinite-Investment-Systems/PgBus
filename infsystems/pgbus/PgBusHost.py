@@ -12,6 +12,7 @@ import datetime
 import inspect
 import contextlib
 import asyncpg
+import gc
 import uuid6
 import signal
 import sys
@@ -21,6 +22,20 @@ if sys.version_info < (3, 11, 0):
     from async_timeout import timeout as _timeout
 else:
     from asyncio import timeout as _timeout
+
+try:
+    import psutil  # unused here, but importable from this module since 0.1.0
+except ImportError:
+    psutil = None
+
+__all__ = [
+    "HandlerTimeoutError", "NoRetryException", "PgBus", "PgBusHandlerContext", "PgBusHost", "PgBusHostSettings",
+    "PgBusMessage", "PgBusRegistration", "PgBusSubProcessFork",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "asyncio", "asyncpg", "contextlib", "datetime", "gc", "import_module", "inspect", "logging",
+    "pgbus_listener", "psutil", "traceback", "uuid6",
+]
+
 
 class PgBusHost:
     def __init__(self,
@@ -66,11 +81,11 @@ class PgBusHost:
             return module
 
         # if the path is to a attribute of a module (func/class/etc)
-        except ImportError:
+        except ImportError as ex:
             filepath, attr_name = path.rsplit('.', 1)
             module = import_module(filepath)
             if not module or not hasattr(module, attr_name):
-                raise ImportError(f'Cannot import "{attr_name}" from "{filepath}"!')
+                raise ImportError(f'Cannot import "{attr_name}" from "{filepath}"!') from ex
             attr = getattr(module, attr_name)
             return attr
 
@@ -190,17 +205,19 @@ class PgBusHost:
                                   conn: asyncpg.connection.Connection,
                                   error_message: str|None = None):
 
-        registration = await self._get_registration_for_message(message, conn)
+        try:
+            registration = await self._get_registration_for_message(message, conn)
+        except NoRetryException:
+            # Its registration was deleted while it was in flight. Nothing asks for a log then, and raising here
+            # would undo the dead letter that is being written for that reason.
+            return
 
         if not registration.keep_log:
             return
-        
-
-        
 
         await conn.execute(
-            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload, 
-                                            priority, correlation_key, scheduled_at, dequeued_at, processed_at, error) 
+            """INSERT INTO pgbus.message_log(key, queue_name, message_type, payload,
+                                            priority, correlation_key, scheduled_at, dequeued_at, processed_at, error)
                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
             message.key, message.queue_name, message.message_type,
             message.payload, message.priority, message.correlation_key, message.scheduled_at,
@@ -219,10 +236,10 @@ class PgBusHost:
                                    error_message: str,
                                    conn: asyncpg.connection.Connection):
         await conn.execute(
-            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload, 
-                                        priority, correlation_key, error, scheduled_at, captured_at, dequeued_at) 
+            """INSERT INTO pgbus.dead_letter(key, queue_name, message_type, payload,
+                                        priority, correlation_key, error, scheduled_at, captured_at, dequeued_at)
                 VALUES($1, $2, $3, $4, $5, $6, $7, $8, STATEMENT_TIMESTAMP(), $9)""",
-            str(uuid6.uuid7()), message.queue_name, message.message_type,
+            message.key, message.queue_name, message.message_type,
             message.payload, message.priority, message.correlation_key,
             error_message, message.scheduled_at, message.dequeued_at)
         self._logger.warning(
@@ -234,21 +251,26 @@ class PgBusHost:
     async def move_from_dead_letter(self,
                                     queue_name: str | None,
                                     message_type: str | None):
+        """Requeue the dead letters of a queue and message type (None matches all) and wake the hosts."""
 
         async with self._pool_connection() as conn:
             async with conn.transaction():
-                await conn.execute(
-                    """INSERT INTO pgbus.message(
-                    key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
-                    SELECT key, queue_name, message_type, payload, priority, correlation_key, scheduled_at
-                    FROM pgbus.dead_letter
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
+                # One statement, so a dead letter captured meanwhile is not deleted without being moved.
+                rows = await conn.fetch(
+                    """WITH moved AS (
+                        DELETE FROM pgbus.dead_letter
+                        WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)
+                        RETURNING key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
+                    INSERT INTO pgbus.message(
+                        key, queue_name, message_type, payload, priority, correlation_key, scheduled_at)
+                    SELECT key, queue_name, message_type, payload, priority, correlation_key,
+                           COALESCE(scheduled_at, CURRENT_TIMESTAMP::TIMESTAMP)
+                    FROM moved
+                    RETURNING queue_name""",
                     queue_name, message_type)
 
-                await conn.execute(
-                    """DELETE FROM pgbus.dead_letter 
-                    WHERE (queue_name=$1 OR $1 IS NULL) AND (message_type=$2 OR $2 IS NULL)""",
-                    queue_name, message_type)
+                for queue in sorted({row['queue_name'] for row in rows}):
+                    await conn.execute("SELECT pg_notify($1, '')", queue)
 
     async def _pull_and_lock(self,
                              queue_name: str,
@@ -257,27 +279,27 @@ class PgBusHost:
         self.status = f'Last pull at: {datetime.datetime.now(datetime.timezone.utc)}'
 
         stmt = """WITH msg AS (
-                SELECT 
+                SELECT
                      m.key
                     ,m.queue_name
                     ,m.message_type
                     ,m.payload
                     ,m.priority
-                    ,m.correlation_key 
-                    ,m.scheduled_at 
+                    ,m.correlation_key
+                    ,m.scheduled_at
                 FROM pgbus.message m
                 INNER JOIN pgbus.registration r
-                ON r.queue_name=m.queue_name AND 
-                    r.message_type=m.message_type  
+                ON r.queue_name=m.queue_name AND
+                    r.message_type=m.message_type
                 WHERE
-                m.queue_name = $1 
+                m.queue_name = $1
                 AND r.is_active = TRUE
                 AND m.scheduled_at <= STATEMENT_TIMESTAMP()
-                ORDER BY m.priority DESC, m.key 
-                FOR UPDATE OF m SKIP LOCKED 
+                ORDER BY m.priority DESC, m.key
+                FOR UPDATE OF m SKIP LOCKED
                 LIMIT 1)
             UPDATE pgbus.message
-            SET dequeued_at = STATEMENT_TIMESTAMP() 
+            SET dequeued_at = STATEMENT_TIMESTAMP()
             FROM msg
             WHERE pgbus.message.key = msg.key
             RETURNING msg.*,STATEMENT_TIMESTAMP()::TIMESTAMP WITHOUT TIME ZONE AS dequeued_at"""
@@ -305,7 +327,7 @@ class PgBusHost:
         async with self._pool_connection() as conn:
             await conn.execute(
                 """INSERT INTO pgbus.registration
-                        (queue_name, message_type, topic_name, description, handler_function, 
+                        (queue_name, message_type, topic_name, description, handler_function,
                         run_as_subprocess, prevent_duplication, keep_log)
                     VALUES($1, $2, $3, $4, $5, $6, $7, $8)
                     ON CONFLICT (queue_name, message_type)
@@ -341,7 +363,7 @@ class PgBusHost:
             return await asyncpg.connect(
                 self._connection_string,
                 statement_cache_size=0,
-                server_settings={'application_name': f"PgBusHost"},
+                server_settings={'application_name': "PgBusHost"},
                 timeout=5,
                 command_timeout=10)
 
@@ -410,12 +432,13 @@ class PgBusHost:
         total_workers = queue_count * workers_per_queue
         pool_max_size = self._bus.pool.get_max_size()
         if total_workers >= pool_max_size:
-            raise ValueError(
-                f'{queue_count} queue(s) x max_workers_per_queue={workers_per_queue} = {total_workers} workers, '
-                f'but the pool max_size is {pool_max_size}. Each worker holds one pool connection for as long as '
-                f'it runs, so the pool needs more connections than workers (max_size of at least '
-                f'{total_workers + 1}, more if the same pool also serves sends outside handlers). '
-                f'Enlarge the pool or lower max_workers_per_queue.')
+            self._logger.warning(
+                '%d queue(s) x max_workers_per_queue=%d = %d workers, but the pool max_size is %d. Each worker '
+                'holds one pool connection for as long as it runs, so with every worker busy a handler that calls '
+                'the bus without conn= waits for a connection that may never be released. Use a max_size of at '
+                'least %d (more if the same pool also serves sends outside handlers), or lower '
+                'max_workers_per_queue.',
+                queue_count, workers_per_queue, total_workers, pool_max_size, total_workers + 1)
 
     async def _cancel_workers(self) -> None:
         tasks = [t for t in self._puller_tasks if not t.done()]
@@ -545,7 +568,7 @@ class PgBusHost:
                 await self._sleep_unless_stopping(self._setting.retry_wait_time ** attempt)
                 if self._termination_requested:
                     self._logger.warning('Termination has been requested; message %s stays queued.', message.key)
-                    raise _RetryAbandoned()
+                    raise _RetryAbandoned() from ex
                 continue
 
             await self._add_to_message_log(message, conn)

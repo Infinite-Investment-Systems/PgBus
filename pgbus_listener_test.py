@@ -6,7 +6,7 @@ import os
 from dotenv import load_dotenv
 from infsystems.pgbus.PgBus import PgBus
 from infsystems.pgbus.PgBusHost import PgBusHost
-from infsystems.pgbus.bus_model import *
+from infsystems.pgbus.bus_model import PgBusHostSettings
 
 
 async def main():

@@ -5,9 +5,17 @@ import platform
 import traceback
 # noinspection PyProtectedMember
 from pydoc import locate
-from infsystems.pgbus.PgBusHandlerContext import *
+from infsystems.pgbus.PgBusHandlerContext import Any, BasePgBus, PgBusHandlerContext, PgBusHostSettings, asyncpg
 import asyncio
+from dotenv import load_dotenv
 from infsystems.pgbus.bus_model import NoRetryException, PgBusMessage
+
+__all__ = [
+    "BasePgBus", "NoRetryException", "PgBusHandlerContext", "PgBusHostSettings", "PgBusMessage",
+    "PgBusSubProcessFork", "SubProcessHandlerError", "SubProcessResult",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "asyncio", "asyncpg", "load_dotenv", "locate", "logging", "multiprocessing", "platform", "traceback",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -81,7 +89,7 @@ class PgBusSubProcessFork:
             result: SubProcessResult | None = None
             try:
                 result = result_queue.get(timeout=1)
-            except (Exception,):
+            except Exception:
                 pass
             finally:
                 self._deplete_queue(result_queue)
@@ -103,7 +111,11 @@ class PgBusSubProcessFork:
             # A child that was killed, crashed or called sys.exit() reports nothing on the exception queue,
             # so the exit code is the only reliable failure signal. Never treat a non-zero exit as success.
             if exit_code != 0:
-                raise RuntimeError(f'Sub-process {process.name} exited with code {exit_code}')
+                raise RuntimeError(
+                    f'Sub-process {process.name} exited with code {exit_code} without reporting an exception. A '
+                    f'negative code is the signal that killed it (-9 is SIGKILL, which the out-of-memory killer '
+                    f'sends). With a positive code it ended on its own; a traceback, if any, is in the standard '
+                    f'error of the host.')
 
     @staticmethod
     def _deplete_queue(queue: multiprocessing.Queue):
@@ -120,6 +132,7 @@ class PgBusSubProcessFork:
                          logger_queue: multiprocessing.Queue,
                          result_queue: multiprocessing.Queue,
                          log_level: int = logging.WARNING):
+        load_dotenv()
         try:
             # Forward the child's records to the parent's handlers, at the parent's level.
             h = logging.handlers.QueueHandler(logger_queue)

@@ -39,6 +39,14 @@ if sys.version_info < (3, 11, 0):
 else:
     from asyncio import timeout  # type: ignore
 
+__all__ = [
+    "ConnectFunc", "ListenPolicy", "NO_TIMEOUT", "Notification", "NotificationHandler", "NotificationListener",
+    "NotificationOrTimeout", "Timeout",
+    # `import *` gave these too in 0.1.0, which had no __all__, and consumers rely on it.
+    "Any", "Callable", "Coroutine", "Dict", "List", "Optional", "Set", "Union", "asyncio", "asyncpg",
+    "contextlib", "dataclasses", "enum", "logger", "logging", "random", "sys", "timeout",
+]
+
 logger = logging.getLogger(__name__)
 
 
@@ -198,10 +206,10 @@ class NotificationListener:
         while True:
             try:
                 connection = await self._connect()
-                failed_connect_attempts = 1
                 try:
 
-                    await connection.execute(f"SET application_name TO 'PgBusHost-{'-'.join(queue_per_channel.keys())}'")
+                    await connection.execute("SELECT set_config('application_name', $1, false)",
+                                             f"PgBusHost-{'-'.join(queue_per_channel.keys())}")
 
                     for channel, queue in queue_per_channel.items():
                         push = self._get_push_callback(queue, collapse)
@@ -210,6 +218,8 @@ class NotificationListener:
                             # Anything sent while the connection was down produced no notification here.
                             push(None, None, channel, None)
                     connected_before = True
+                    # Only now: a connection that opens but cannot listen still counts as a failed attempt.
+                    failed_connect_attempts = 1
                     if ready is not None:
                         ready.set()
 

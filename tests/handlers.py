@@ -24,6 +24,11 @@ async def no_retry_handler(context: PgBusHandlerContext, message: PgBusMessage) 
     raise NoRetryException("do not retry this one")
 
 
+async def not_implemented_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    CALLS[message.queue_name].append(message.payload)
+    raise NotImplementedError("nothing handles this")
+
+
 async def db_error_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     CALLS[message.queue_name].append(message.payload)
     await context.shared_pg_connection.execute("SELECT 1/0")
@@ -127,3 +132,10 @@ async def sub_tick_handler(context: PgBusHandlerContext, message: PgBusMessage) 
 async def sub_no_retry_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
     _touch(message.payload, "no-retry")
     raise NoRetryException("do not retry this one")
+
+
+async def sub_unpicklable_handler(context: PgBusHandlerContext, message: PgBusMessage) -> None:
+    class UnpicklableError(Exception):
+        """A local class, so pickle cannot find it by name."""
+
+    raise UnpicklableError("cannot cross the process boundary")
